@@ -94,8 +94,11 @@ class MeetingContext:
     def hotwords(self) -> str:
         """A short vocabulary for Whisper: only what is specific to this
         meeting. Whisper keeps ~220 tokens of it, and a long list of names it
-        then hears everywhere does more harm than good."""
-        terms = [self.client, self.file, self.court, self.case_number, *self.people, self.firm]
+        then hears everywhere does more harm than good. The firm's own name is
+        left out: it is in every recording's prompt yet rarely spoken, and on
+        speech Whisper cannot make out it was written back instead ("Khaminwa,
+        khaminwa, khaminwa.")."""
+        terms = [self.client, self.file, self.court, self.case_number, *self.people]
         return ", ".join(dict.fromkeys(t for t in terms if t))
 
     def describe(self) -> str:

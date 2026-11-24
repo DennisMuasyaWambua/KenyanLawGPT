@@ -108,4 +108,6 @@ jobs:
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
           DEPLOY_SITE: ${{ vars.DEPLOY_SITE }}
+          # Written into the server .env by deploy.sh (only when set).
+          GMI_CLOUD_API_KEY: ${{ secrets.GMICLOUDAPIKEY }}
         run: infra/deploy.sh

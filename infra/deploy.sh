@@ -22,6 +22,46 @@ echo "==> Deploying $(git log -1 --format='%h %s') to $DEPLOY_HOST:$DIR"
 
 git archive --format=tar HEAD | "${SSH[@]}" "$DEPLOY_HOST" "mkdir -p '$DIR' && tar -x -C '$DIR'"
 
+# Secrets kept in CI (GitHub secrets) are written into the server .env, so a
+# key rotated in GitHub reaches production on the next deploy. Only variables
+# set and non-empty here are touched; every other .env line is left as is.
+# Values go over stdin, never on a command line.
+SYNC_VARS=(GMI_CLOUD_API_KEY)
+SYNC=()
+for v in "${SYNC_VARS[@]}"; do
+  val="${!v:-}"
+  val="${val//$'\r'/}"
+  [ -n "$val" ] && SYNC+=("$v=$val")
+done
+if [ ${#SYNC[@]} -gt 0 ]; then
+  read -r -d '' ENV_MERGE <<'SH' || true
+set -euo pipefail
+cd "$1"
+test -f .env || { echo 'missing .env' >&2; exit 1; }
+umask 077
+tmp="$(mktemp .env.sync.XXXXXX)"
+cp .env "$tmp"
+changed=0
+while IFS= read -r line; do
+  key="${line%%=*}"
+  grep -qxF -- "$line" "$tmp" && continue
+  K="$key" L="$line" awk 'index($0, ENVIRON["K"] "=") == 1 { if (!done) print ENVIRON["L"]; done = 1; next }
+                          { print } END { if (!done) print ENVIRON["L"] }' "$tmp" > "$tmp.new"
+  mv "$tmp.new" "$tmp"
+  changed=1
+  echo "==> .env: updated $key"
+done
+if [ "$changed" = 1 ]; then
+  cp -p .env ".env.bak-$(date +%Y%m%d%H%M%S)"
+  chmod --reference=.env "$tmp"
+  mv "$tmp" .env
+else
+  rm -f "$tmp"
+fi
+SH
+  printf '%s\n' "${SYNC[@]}" | "${SSH[@]}" "$DEPLOY_HOST" "bash -c $(printf %q "$ENV_MERGE") _ $(printf %q "$DIR")"
+fi
+
 "${SSH[@]}" "$DEPLOY_HOST" "set -euo pipefail; cd '$DIR'
   test -f .env || { echo 'missing .env (copy it from the old server; see docs/DEPLOY_NEW_SERVER.md)' >&2; exit 1; }
   test -f infra/certs/ca.crt || { echo '==> generating mTLS certs'; make certs; }

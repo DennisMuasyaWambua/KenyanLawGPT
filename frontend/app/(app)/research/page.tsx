@@ -23,6 +23,7 @@ export default function ResearchPage() {
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<"query" | "reason">("query");
   const [includeSuperseded, setIncludeSuperseded] = useState(false);
+  const [asOf, setAsOf] = useState("");
   const [history, setHistory] = useState<Item[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -36,7 +37,8 @@ export default function ResearchPage() {
     setQuery("");
     setBusy(true);
     try {
-      await streamResearch(mode, { query: q, include_superseded: includeSuperseded, max_hops: 3 }, {
+      const asOfDate = mode === "query" && asOf ? asOf : undefined;
+      await streamResearch(mode, { query: q, include_superseded: includeSuperseded, max_hops: 3, as_of: asOfDate }, {
         onStart: (p) => update((it) => ({
           ...it, status: "writing",
           r: { ...it.r, intent: p.intent || "", chunks: p.chunks || p.context || [], steps: p.steps },
@@ -75,7 +77,14 @@ export default function ResearchPage() {
             <input type="radio" checked={mode === "reason"} onChange={() => setMode("reason")} />
             Graph reasoning (multi-hop)
           </label>
-          <label className="ml-auto flex items-center gap-2 text-xs text-ink/60">
+          {mode === "query" && (
+            <label className="ml-auto flex items-center gap-2 text-xs text-ink/60">
+              law as at
+              <input type="date" className="input !w-auto !py-1" value={asOf}
+                onChange={(e) => setAsOf(e.target.value)} />
+            </label>
+          )}
+          <label className={`flex items-center gap-2 text-xs text-ink/60 ${mode === "query" ? "" : "ml-auto"}`}>
             <input type="checkbox" checked={includeSuperseded}
               onChange={(e) => setIncludeSuperseded(e.target.checked)} />
             include superseded/overturned law (historical)

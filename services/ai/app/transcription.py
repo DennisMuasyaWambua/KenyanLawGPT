@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -157,6 +158,94 @@ def _confident(seg) -> bool:
             and getattr(seg, "no_speech_prob", 0.0) < 0.6 and getattr(seg, "compression_ratio", 1.0) < 2.4)
 
 
+# Second opinion on doubtful segments (FasterWhisperProvider._reconsider).
+# Whisper's language ID is unreliable on short clips of Kenyan-accented speech:
+# a 5 s Swahili remark can score 99% English, and decoded as English it comes
+# out as invented English sentences. Those decodes are low-confidence (Whisper
+# typically falls back to sampling), while the same audio decoded as Swahili is
+# not, so a doubtful segment is decoded again in the other language and the
+# more confident reading is kept.
+_DOUBT_LOGPROB = -0.8   # avg log-prob below this earns a second opinion
+_SWITCH_MARGIN = 0.2    # the other reading must be this much more confident
+_ECHO_SHARE = 0.6       # share of a segment's words taken from the hotwords
+_ECHO_MIN_LOGPROB = -1.0
+# faster-whisper's log_prob_threshold. A segment decoded at temperature > 0 is
+# one whose greedy decode failed it (or repeated itself); its sampled reading can
+# score well by chance, so it counts as no better than this.
+_FALLBACK_LOGPROB = -1.0
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+(?:'[^\W_]+)?", (text or "").lower())
+
+
+def _vocabulary(hotwords: str) -> set[str]:
+    return {w for w in _words(hotwords) if len(w) >= 3}
+
+
+def _is_echo(text: str, vocab: set[str]) -> bool:
+    """The hotwords repeated back instead of speech ("Khaminwa, khaminwa,
+    khaminwa."). Whisper does this when it cannot make out the audio: the
+    hotwords sit in its prompt and copying them is the likeliest output."""
+    words = _words(text)
+    if not vocab or len(words) < 2 or (len(words) < 3 and len(set(words)) > 1):
+        return False
+    return sum(w in vocab for w in words) >= _ECHO_SHARE * len(words)
+
+
+def _text(tagged) -> str:
+    return " ".join(seg.text.strip() for seg, _ in tagged).strip()
+
+
+def _duration(seg) -> float:
+    return max(0.01, getattr(seg, "end", 0.0) - getattr(seg, "start", 0.0))
+
+
+def _logprob(seg) -> float:
+    lp = getattr(seg, "avg_logprob", 0.0)
+    return min(lp, _FALLBACK_LOGPROB) if (getattr(seg, "temperature", 0.0) or 0.0) > 0 else lp
+
+
+def _score(segs) -> float:
+    """Duration-weighted average log-prob (see _logprob); -inf for no segments."""
+    total = sum(_duration(s) for s in segs)
+    if not segs or not total:
+        return float("-inf")
+    return sum(_logprob(s) * _duration(s) for s in segs) / total
+
+
+def _spoken_languages(tagged) -> str:
+    """"sw", "en+sw", ...: languages by how much of the speech was in each."""
+    share: dict[str, float] = {}
+    for seg, lang in tagged:
+        if lang and seg.text.strip():
+            share[lang] = share.get(lang, 0.0) + _duration(seg)
+    return "+".join(sorted(share, key=lambda code: -share[code]))
+
+
+def _units(tagged, clips: list, total: float) -> list[dict]:
+    """What _reconsider judges as a whole, in time order: each speech clip with
+    the segments decoded from it, and any segment outside every clip on its own
+    (its span padded 0.2 s, never into its neighbours)."""
+    import bisect
+
+    starts = [a for a, _ in clips]
+    by_clip: dict[int, list[int]] = {}
+    units: list[dict] = []
+    for i, (seg, _) in enumerate(tagged):
+        mid = (seg.start + seg.end) / 2
+        k = bisect.bisect_right(starts, mid) - 1
+        if k >= 0 and mid <= clips[k][1] + 0.01:
+            by_clip.setdefault(k, []).append(i)
+            continue
+        lo = tagged[i - 1][0].end if i > 0 else 0.0
+        hi = tagged[i + 1][0].start if i + 1 < len(tagged) else total
+        units.append({"idx": [i], "span": [round(min(seg.start, max(lo, seg.start - 0.2)), 2),
+                                           round(max(seg.end, min(hi, seg.end + 0.2)), 2)]})
+    units += [{"idx": idx, "span": [clips[k][0], clips[k][1]]} for k, idx in by_clip.items()]
+    return sorted(units, key=lambda u: u["span"][0])
+
+
 class _AllowedLanguages:
     """Wraps the CTranslate2 Whisper model so every language detection —
     whole-file and per-window (faster-whisper's ``multilingual`` mode) — only
@@ -176,15 +265,23 @@ class _AllowedLanguages:
             kept = [(tok, p) for tok, p in langs if tok in self._allowed] or langs
             total = sum(p for _, p in kept) or 1.0
             out.append([(tok, p / total) for tok, p in kept])
+            code = out[-1][0][0][2:-2]
+            self._seen.last = code
             seen = getattr(self._seen, "langs", None)
             if seen is not None:
-                seen.add(out[-1][0][0][2:-2])
+                seen.add(code)
         return out
 
     def track(self) -> set[str]:
         """Start recording the languages chosen on this thread; returns the set."""
         self._seen.langs = set()
+        self._seen.last = ""
         return self._seen.langs
+
+    def current(self) -> str:
+        """The language of the window being decoded on this thread (faster-whisper
+        detects a window's language just before decoding it)."""
+        return getattr(self._seen, "last", "")
 
     def __getattr__(self, name):
         return getattr(self._model, name)
@@ -261,9 +358,12 @@ class FasterWhisperProvider:
             samples = decode_audio(tmp.name, sampling_rate=16000)  # decode once
         if len(samples) == 0:
             return TranscriptResult(text="", language="", provider="faster-whisper")
-        language = self._pick_language(samples)
         mode = self._code_switch_mode()
         code_switch = mode != "off"
+        # Code-switching: every window detects its own language, so a whole-file
+        # detection would only cost an extra encoder pass (and on short clips it
+        # is no more reliable than the per-window one).
+        language = self._cfg.transcribe_languages[0] if code_switch else self._pick_language(samples)
         opts = dict(
             language=language,
             # Code-switched meetings (English <-> Swahili): each window gets its
@@ -295,46 +395,128 @@ class FasterWhisperProvider:
             # puts both languages in one window and drops the minority one.
             # VAD still decides what is decoded, so silence never is.
             first.update(vad_filter=False, clip_timestamps=[t for c in clips for t in c])
-        seen = self._langs.track() if code_switch else set()
-        segments, info = self._model.transcribe(samples, **first)
-        segments = list(segments)
-        text = " ".join(seg.text.strip() for seg in segments).strip()
-        if not text:
+        if code_switch:
+            self._langs.track()
+        tagged, info = self._decode(samples, first)
+        if not _text(tagged):
             # Quiet speech (distant/low-gain mic) can fall under the default
             # VAD threshold. Retry with a more sensitive VAD — but never with
             # VAD disabled: on silence Whisper then hallucinates text and its
             # temperature fallback can grind for many minutes per recording.
-            segments, info = self._model.transcribe(
-                samples, **opts, vad_parameters={"threshold": 0.25})
-            segments = list(segments)
-            text = " ".join(seg.text.strip() for seg in segments).strip()
-        if code_switch and text:
-            segments = self._recover_dropped_speech(samples, segments, opts)
-            text = " ".join(seg.text.strip() for seg in segments).strip()
+            tagged, info = self._decode(samples, dict(opts, vad_parameters={"threshold": 0.25}))
+        if code_switch and _text(tagged):
+            tagged = self._recover_dropped_speech(samples, tagged, opts)
+            tagged = self._reconsider(samples, tagged, opts, clips)
+        segments = [seg for seg, _ in tagged]
+        text = _text(tagged)
         utterances = self._speakers(samples, segments, num_speakers) if diarize and text else []
-        if len(seen) > 1:
-            # e.g. "en+sw": the meeting switched languages.
-            language = "+".join(sorted(seen, key=lambda c: c != language))
-        return TranscriptResult(text=text, language=language or getattr(info, "language", "") or "",
+        # e.g. "en+sw": the meeting switched languages (main language first).
+        spoken = _spoken_languages(tagged) if text else ""
+        return TranscriptResult(text=text, language=spoken or language or getattr(info, "language", "") or "",
                                 provider="faster-whisper", segments=utterances)
 
-    def _recover_dropped_speech(self, samples, segments: list, opts: dict) -> list:
+    def _decode(self, samples, opts: dict) -> tuple[list, object]:
+        """Whisper's segments, each paired with the language it was decoded in."""
+        segments, info = self._model.transcribe(samples, **opts)
+        fixed = opts.get("language") or getattr(info, "language", "") or ""
+        per_window = opts.get("multilingual") and getattr(self, "_langs", None) is not None
+        # Consumed lazily on purpose: faster-whisper detects each window's
+        # language just before yielding that window's segments.
+        return [(seg, (self._langs.current() if per_window else "") or fixed) for seg in segments], info
+
+    def _recover_dropped_speech(self, samples, tagged: list, opts: dict) -> list:
         """Second pass over speech the first pass returned no words for (see
         _uncovered_speech): each stretch is decoded on its own, where language
         detection sees only it. Costs nothing when nothing was dropped."""
-        gaps = _uncovered_speech(samples, segments)
+        gaps = _uncovered_speech(samples, [seg for seg, _ in tagged])
         if not gaps:
-            return segments
+            return tagged
         retry = dict(opts, vad_filter=False, multilingual=True, clip_timestamps=[t for g in gaps for t in g])
         try:
-            found, _ = self._model.transcribe(samples, **retry)
-            found = [seg for seg in found if _confident(seg)]
+            found, _ = self._decode(samples, retry)
+            found = [(seg, lang) for seg, lang in found if _confident(seg)]
         except Exception as exc:  # noqa: BLE001 — keep the first pass
             log().warning("dropped-speech recovery failed (%s)", exc)
-            return segments
+            return tagged
         log().info("recovered %d segment(s) from %d stretch(es) of untranscribed speech (%.0fs)",
                    len(found), len(gaps), sum(b - a for a, b in gaps))
-        return sorted(segments + found, key=lambda seg: seg.start)
+        return sorted(tagged + found, key=lambda item: item[0].start)
+
+    def _reconsider(self, samples, tagged: list, opts: dict, clips: list | None = None) -> list:
+        """Second opinion on stretches that are probably wrong:
+
+        * doubtful — low confidence or a temperature fallback (see _logprob),
+          typically speech decoded in the wrong language: decoded again in the
+          other language(s), and that reading replaces it only if clearly more
+          confident;
+        * hotword echoes (_is_echo) — decoded again in every language without
+          the hotwords; dropped if nothing confident comes out.
+
+        The unit judged and re-decoded is the speech clip the first pass decoded
+        (``clips``, turns mode) — a misread segment's own timestamps are as
+        unreliable as its text — or, without clips, each segment padded a little.
+        All units needing the same language share one decode call."""
+        units = [u for u in _units(tagged, clips or [], len(samples) / 16000)]
+        vocab = _vocabulary(opts.get("hotwords") or "")
+        for u in units:
+            segs = [tagged[i][0] for i in u["idx"]]
+            u["echo"] = any(_is_echo(seg.text, vocab) for seg in segs)
+            u["score"] = _score(segs)
+            u["lang"] = _spoken_languages([tagged[i] for i in u["idx"]]).split("+")[0]
+        units = [u for u in units if u["echo"] or u["score"] < _DOUBT_LOGPROB]
+        if not units:
+            return tagged
+
+        plain = {k: v for k, v in opts.items() if k != "hotwords"}
+        plain.update(vad_filter=False, multilingual=False)
+        candidates: list[list] = [[] for _ in units]
+        for alt in self._cfg.transcribe_languages:
+            wanted = [k for k, u in enumerate(units) if u["echo"] or u["lang"] != alt]
+            stamps, end = [], 0.0
+            for k in list(wanted):  # increasing, non-overlapping
+                a, b = max(units[k]["span"][0], end), units[k]["span"][1]
+                if b - a < 0.1:
+                    wanted.remove(k)
+                    continue
+                stamps += [a, b]
+                end = b
+            if not wanted:
+                continue
+            try:
+                found, _ = self._decode(samples, dict(plain, language=alt, clip_timestamps=stamps))
+            except Exception as exc:  # noqa: BLE001 — keep what we have
+                log().warning("second opinion in %s failed (%s)", alt, exc)
+                continue
+            for k in wanted:
+                a, b = units[k]["span"]
+                inside = [seg for seg, _ in found if a - 0.01 <= (seg.start + seg.end) / 2 <= b + 0.01
+                          and seg.text.strip()]
+                candidates[k].append((alt, inside))
+
+        replace: dict[int, list] = {}
+        drop: set[int] = set()
+        switched = dropped = 0
+        for k, u in enumerate(units):
+            bar = _ECHO_MIN_LOGPROB if u["echo"] else u["score"] + _SWITCH_MARGIN
+            best = None
+            for alt, segs in candidates[k]:
+                if segs and _score(segs) > bar:
+                    best, bar = (alt, segs), _score(segs)
+            if best is not None:
+                replace[min(u["idx"])] = [(seg, best[0]) for seg in best[1]]
+                drop.update(u["idx"])
+                switched += 1
+            elif u["echo"]:
+                drop.update(u["idx"])  # only the hotwords came out: nothing was understood
+                dropped += 1
+        log().info("second opinion on %d stretch(es): %d re-read, %d hotword echo(es) dropped",
+                   len(units), switched, dropped)
+        out: list = []
+        for i, item in enumerate(tagged):
+            out += replace.get(i, [])
+            if i not in drop:
+                out.append(item)
+        return out
 
     def _code_switch_mode(self) -> str:
         """"turns" | "window" | "off" (see Config.transcribe_code_switch)."""

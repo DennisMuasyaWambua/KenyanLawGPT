@@ -14,6 +14,7 @@ message TenantScopedQuery {
   bool include_superseded = 5;   // surface amended/overturned law for historical questions
   string file_id = 6;            // optional: bias retrieval toward a file's subgraph
   string trace_id = 7;           // correlation id propagated from the frontend
+  string as_of = 8;              // optional YYYY-MM-DD: public law in force on that date
 }
 
 message RankedContext {

@@ -52,4 +52,4 @@ test-integration:
 	cd services/ai && WAKILI_INTEGRATION=1 \
 	  DATABASE_URL=postgresql://wakili_app:wakili_app_pw@localhost:55432/wakili \
 	  NEO4J_URI=bolt://localhost:7687 NEO4J_PASSWORD=wakili-neo4j \
-	  ../../.venv/bin/python -m pytest tests/test_leakage_integration.py -v
+	  ../../.venv/bin/python -m pytest tests/test_leakage_integration.py tests/test_retrieval_regressions.py tests/test_drafting_and_ingestion.py -v

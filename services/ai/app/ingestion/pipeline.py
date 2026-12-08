@@ -25,7 +25,8 @@ def _to_date(value: Optional[str]):
 
 from ..chunking import chunk_text
 from ..config import Config
-from ..db import vec_literal
+from ..db import IN_FORCE_STATUSES, vec_literal
+from ..reembed import reembed_rows
 from ..embeddings import EmbeddingProvider
 from ..graph.client import Graph
 from ..logging_setup import log
@@ -147,13 +148,17 @@ class IngestionPipeline:
                 if self.cfg.ingest_offline_samples:
                     docs = crawler.samples()
                 else:
+                    # A live corpus never falls back to the sample excerpts:
+                    # they are not the law, and would be cited as if they were.
                     try:
                         async for doc in crawler.fetch(http):
                             docs.append(doc)
+                        if not docs:
+                            report.errors.append("live fetch returned no documents")
                     except Exception as exc:
                         report.errors.append(f"live fetch failed: {exc}")
-                        log().warning("crawler %s live fetch failed (%s); using samples", name, exc)
-                        docs = crawler.samples()
+                    if report.errors:
+                        log().warning("crawler %s: %s", name, report.errors[-1])
                 for doc in docs:
                     try:
                         await self._ingest_doc(doc, report)
@@ -164,39 +169,54 @@ class IngestionPipeline:
                 reports.append(report)
         return reports
 
+    def _chunks_of(self, doc: LegalDocument) -> tuple[list[str], list[dict]]:
+        # Opinions are embedded as their own chunks so a dissent is retrievable
+        # independently of the majority holding.
+        texts = chunk_text(doc.full_text)
+        metas = [{"kind": "body"}] * len(texts)
+        for op in doc.opinions:
+            texts.append(f"{op.kind.upper()} opinion of {op.judge} in {doc.title}:\n{op.text}")
+            metas.append({"kind": "opinion", "judge": op.judge, "opinion_kind": op.kind})
+        return texts, metas
+
     async def _ingest_doc(self, doc: LegalDocument, report: RunReport) -> None:
         new_hash = doc.content_hash
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT content_hash, version, status FROM public.public_documents WHERE doc_id = $1",
-                doc.doc_id,
+                """SELECT content_hash, version, status,
+                          EXISTS (SELECT 1 FROM public.public_vectors v
+                                  WHERE v.doc_id = d.doc_id AND v.embedding_model <> $2) AS stale
+                   FROM public.public_documents d WHERE doc_id = $1""",
+                doc.doc_id, self.embedder.name,
             )
-            if row and row["content_hash"] == new_hash:
-                report.unchanged_docs += 1
-                return
+        if row and row["content_hash"] == new_hash:
+            if row["stale"]:
+                async with self.pool.acquire() as conn:
+                    await reembed_rows(conn, self.embedder, "public.public_vectors", doc.doc_id)
+            report.unchanged_docs += 1
+            return
 
-            # The new version's effective date is when the prior version stops
-            # being in force (defaults to today if the source gave no date).
-            repeal_on = doc.effective_date or date.today().isoformat()
+        # Embed before writing anything, so a failure here leaves no trace and
+        # the next run tries again.
+        texts, metas = self._chunks_of(doc)
+        embeddings = await self.embedder.embed(texts) if texts else []
+        # The new version's effective date is when the prior version stops being
+        # in force (defaults to today if the source gave no date).
+        repeal_on = doc.effective_date or date.today().isoformat()
 
+        # One transaction around the graph writes too: if they fail the rows roll
+        # back and the document is retried rather than skipped as "unchanged".
+        async with self.pool.acquire() as conn, conn.transaction():
             if row:  # content changed -> version the prior node, never overwrite
                 old_version = row["version"]
                 archived_id = f"{doc.doc_id}@v{old_version}"
+                # public_vectors follows the rename (ON UPDATE CASCADE).
                 await conn.execute(
                     """UPDATE public.public_documents
                        SET doc_id = $2, status = 'superseded', repealed_date = $3
                        WHERE doc_id = $1""",
-                    doc.doc_id, archived_id, _to_date(repeal_on),
-                )
-                await conn.execute(
-                    "UPDATE public.public_vectors SET doc_id = $2 WHERE doc_id = $1",
-                    doc.doc_id, archived_id,
-                )
-                await self.writer.rename(doc.doc_id, archived_id)
-                await self.writer.set_status(archived_id, "superseded")
-                await self.writer.set_repealed(archived_id, repeal_on)
+                    doc.doc_id, archived_id, _to_date(repeal_on))
                 doc.version = old_version + 1
-                report.superseded_docs += 1
 
             await conn.execute(
                 """INSERT INTO public.public_documents
@@ -209,29 +229,26 @@ class IngestionPipeline:
                 json.dumps(doc.authored_by), json.dumps(doc.metadata), doc.full_text,
                 _to_date(doc.effective_date), _to_date(doc.repealed_date),
             )
-
-            # Vectors: opinions are embedded as their own chunks so a dissent
-            # is retrievable independently of the majority holding.
-            texts = chunk_text(doc.full_text)
-            metas = [{"kind": "body"}] * len(texts)
-            for op in doc.opinions:
-                texts.append(f"{op.kind.upper()} opinion of {op.judge} in {doc.title}:\n{op.text}")
-                metas.append({"kind": "opinion", "judge": op.judge, "opinion_kind": op.kind})
             if texts:
-                embeddings = await self.embedder.embed(texts)
                 await conn.executemany(
-                    """INSERT INTO public.public_vectors (doc_id, chunk_index, chunk_text, embedding, metadata)
-                       VALUES ($1,$2,$3,$4::vector,$5::jsonb)""",
-                    [(doc.doc_id, i, t, vec_literal(e), json.dumps(m))
+                    """INSERT INTO public.public_vectors
+                         (doc_id, chunk_index, chunk_text, embedding, metadata, embedding_model)
+                       VALUES ($1,$2,$3,$4::vector,$5::jsonb,$6)""",
+                    [(doc.doc_id, i, t, vec_literal(e), json.dumps(m), self.embedder.name)
                      for i, (t, e, m) in enumerate(zip(texts, embeddings, metas))],
                 )
 
-        # Graph node + explicit treatment edges. The archived prior version
-        # gets a SUPERSEDED_BY edge to the new node.
-        await self.writer.upsert_document(doc)
+            if row:
+                await self.writer.rename(doc.doc_id, archived_id)
+                await self.writer.set_status(archived_id, "superseded")
+                await self.writer.set_repealed(archived_id, repeal_on)
+            # Graph node, then the archived version's SUPERSEDED_BY edge to it.
+            await self.writer.upsert_document(doc)
+            if row:
+                await self.writer.link(archived_id, "SUPERSEDED_BY", doc.doc_id)
         if row:
-            archived_id = f"{doc.doc_id}@v{row['version']}"
-            await self.writer.link(archived_id, "SUPERSEDED_BY", doc.doc_id)
+            report.superseded_docs += 1
+
         for rel in doc.relations:
             try:
                 await self.writer.link(doc.doc_id, rel.rel_type, rel.target_doc_id)
@@ -241,13 +258,17 @@ class IngestionPipeline:
                     # A repeal/supersession also date-stamps the target as no
                     # longer in force (never deleted) for as-of queries.
                     stamp = _to_date(repeal_on) if rel.rel_type in _REPEALING_RELS else None
+                    # Ending a document's force applies even if it was already
+                    # amended or distinguished; those two only mark a current one.
+                    replaceable = (("current",) if target_status in IN_FORCE_STATUSES
+                                   else IN_FORCE_STATUSES)
                     async with self.pool.acquire() as conn:
                         await conn.execute(
                             """UPDATE public.public_documents
                                SET status = $2,
                                    repealed_date = COALESCE($3, repealed_date)
-                               WHERE doc_id = $1 AND status = 'current'""",
-                            rel.target_doc_id, target_status, stamp,
+                               WHERE doc_id = $1 AND status = ANY($4::text[])""",
+                            rel.target_doc_id, target_status, stamp, list(replaceable),
                         )
                     if stamp is not None:
                         await self.writer.set_repealed(rel.target_doc_id, repeal_on)

@@ -254,11 +254,16 @@ def _fake_whisper(monkeypatch, calls, windows=()):
 
         def transcribe(self, samples, **kw):
             calls.append(kw)
-            if kw.get("multilingual"):
-                for _ in windows:
-                    self.model.detect_language("encoder-output")
-            seg = types.SimpleNamespace(text=" Habari, good morning.", words=None)
-            return iter([seg]), types.SimpleNamespace(language="sw")
+
+            def segments():
+                # Like faster-whisper: a window's language is detected just
+                # before that window's segments are yielded.
+                for i, _ in enumerate(windows if kw.get("multilingual") else [None]):
+                    if kw.get("multilingual"):
+                        self.model.detect_language("encoder-output")
+                    yield types.SimpleNamespace(start=5.0 * i, end=5.0 * i + 4.0, text=" Habari, good morning.",
+                                                words=None, avg_logprob=-0.3)
+            return segments(), types.SimpleNamespace(language="sw")
 
         def detect_language(self, samples, **kw):
             return "sw", 0.8, [("sw", 0.8), ("en", 0.2)]
@@ -278,8 +283,7 @@ def test_code_switching_redetects_language_per_window(monkeypatch):
     result = FasterWhisperProvider(cfg)._run(b"\x00" * 10, "meeting.webm")
     assert calls[0]["multilingual"] is True
     assert calls[0]["vad_filter"] is True and "clip_timestamps" not in calls[0]
-    assert calls[0]["language"] == "sw"  # first window's language
-    assert result.language == "sw+en"   # the meeting switched languages
+    assert result.language == "sw+en"   # switched languages; mostly Swahili
 
 
 def test_code_switching_off_when_pinned_or_disabled(monkeypatch):
@@ -309,7 +313,7 @@ def test_turns_mode_decodes_speech_clips_that_end_at_pauses(monkeypatch):
     assert calls[0]["multilingual"] is True
     assert calls[0]["vad_filter"] is False
     assert calls[0]["clip_timestamps"] == [0.5, 12.0, 13.4, 30.1]
-    assert result.language == "sw+en"
+    assert result.language == "en+sw"
 
 
 def test_turns_mode_falls_back_to_vad_windows_without_clips(monkeypatch):
@@ -391,9 +395,120 @@ def test_recovered_speech_is_merged_in_time_order_and_low_confidence_dropped(mon
             return iter([seg(5.6, 10.0, " Mteja anasema shamba liliuzwa."), seg(20.0, 22.0, " Asante.", lp=-1.6)]), None
 
     p = FasterWhisperProvider.__new__(FasterWhisperProvider)
-    p._model = Model()
-    first = [seg(0.0, 5.0, " Good morning."), seg(10.5, 15.0, " We will file the plaint.")]
-    out = p._recover_dropped_speech([0.0], first, {"language": "en", "vad_filter": True})
+    p._model, p._langs = Model(), None
+    first = [(seg(0.0, 5.0, " Good morning."), "en"), (seg(10.5, 15.0, " We will file the plaint."), "en")]
+    out = [s for s, _ in p._recover_dropped_speech([0.0], first, {"language": "en", "vad_filter": True})]
     assert [s.text.strip() for s in out] == ["Good morning.", "Mteja anasema shamba liliuzwa.", "We will file the plaint."]
     assert calls[0]["clip_timestamps"] == [5.6, 10.0, 20.0, 22.0]
     assert calls[0]["multilingual"] is True and calls[0]["vad_filter"] is False
+
+
+def _seg(a, b, text, lp=-0.3):
+    import types
+
+    return types.SimpleNamespace(start=a, end=b, text=text, words=None, avg_logprob=lp,
+                                 no_speech_prob=0.1, compression_ratio=1.2)
+
+
+def _reconsider_provider(readings):
+    """A provider whose model answers each re-decode from ``readings``
+    ({language: [segments]}) and records the calls."""
+    from app.transcription import FasterWhisperProvider
+
+    calls = []
+
+    class Model:
+        def transcribe(self, samples, **kw):
+            calls.append(kw)
+            return iter(readings.get(kw["language"], [])), None
+
+    p = FasterWhisperProvider.__new__(FasterWhisperProvider)
+    p._model, p._langs, p._cfg = Model(), None, Config()
+    return p, calls
+
+
+def test_doubtful_segment_is_reread_in_the_other_language():
+    """A Swahili remark that per-clip language ID called English comes out as
+    invented English at low confidence; read as Swahili it is confident."""
+    p, calls = _reconsider_provider({"sw": [_seg(6.0, 9.8, " Ndio mnaniskia, najaribu kiswahili.", lp=-0.7)]})
+    tagged = [(_seg(0.0, 5.0, " Good morning."), "en"),
+              (_seg(6.0, 9.8, " I have no idea what to do.", lp=-1.2), "en"),
+              (_seg(11.0, 14.0, " We will file the plaint."), "en")]
+    out = p._reconsider([0.0] * 16000 * 15, tagged, {"language": "en", "hotwords": "Wanjiru"})
+    assert [(s.text.strip(), lang) for s, lang in out] == [
+        ("Good morning.", "en"), ("Ndio mnaniskia, najaribu kiswahili.", "sw"), ("We will file the plaint.", "en")]
+    assert len(calls) == 1 and calls[0]["language"] == "sw"
+    assert calls[0]["clip_timestamps"] == [5.8, 10.0]          # padded, not into the neighbours
+    assert "hotwords" not in calls[0] and calls[0]["multilingual"] is False
+
+
+def test_doubtful_segment_kept_unless_the_other_reading_is_clearly_better():
+    p, _ = _reconsider_provider({"sw": [_seg(0.0, 4.0, " Habari ya leo.", lp=-0.95)]})
+    tagged = [(_seg(0.0, 4.0, " The hearing is on Monday.", lp=-0.85), "en")]
+    out = p._reconsider([0.0] * 16000 * 5, tagged, {"language": "en"})
+    assert [(s.text.strip(), lang) for s, lang in out] == [("The hearing is on Monday.", "en")]
+
+
+def test_confident_segments_are_not_reconsidered():
+    p, calls = _reconsider_provider({})
+    tagged = [(_seg(0.0, 4.0, " Habari ya leo."), "sw"), (_seg(4.5, 8.0, " Good morning."), "en")]
+    assert p._reconsider([0.0] * 16000 * 9, tagged, {"language": "en"}) == tagged
+    assert calls == []
+
+
+def test_hotword_echo_is_reread_without_the_hotwords_or_dropped():
+    """Whisper wrote the prompt back ("Khaminwa, khaminwa, ..."), confidently."""
+    echo = [(_seg(0.8, 4.3, " Khaminwa, khaminwa, khaminwa, khaminwa.", lp=-0.2), "en")]
+    p, calls = _reconsider_provider({"sw": [_seg(0.8, 4.3, " Ndio mnaniskia.", lp=-0.76)],
+                                     "en": [_seg(0.8, 4.3, " I'm going to go.", lp=-1.29)]})
+    out = p._reconsider([0.0] * 16000 * 5, echo, {"language": "en", "hotwords": "Khaminwa Advocates"})
+    assert [(s.text.strip(), lang) for s, lang in out] == [("Ndio mnaniskia.", "sw")]
+    assert sorted(c["language"] for c in calls) == ["en", "sw"]  # same language too, without the prompt
+    assert all("hotwords" not in c for c in calls)
+
+    p, _ = _reconsider_provider({"en": [_seg(0.8, 4.3, " So.", lp=-1.5)]})
+    assert p._reconsider([0.0] * 16000 * 5, echo, {"language": "en", "hotwords": "Khaminwa"}) == []
+
+
+def test_hotword_echo_detection():
+    from app.transcription import _is_echo, _vocabulary
+
+    vocab = _vocabulary("Wanjiru v Kamau, Milimani Law Courts, Khaminwa")
+    assert _is_echo("Khaminwa, khaminwa, khaminwa.", vocab)
+    assert _is_echo("Khaminwa khaminwa", vocab)
+    assert _is_echo("Wanjiru Kamau Milimani.", vocab)
+    assert not _is_echo("Khaminwa.", vocab)                       # one word may really be spoken
+    assert not _is_echo("Kamau Wanjiru", vocab)                   # two names, said once each
+    assert not _is_echo("Mr Kamau will be at Milimani on Monday morning.", vocab)
+    assert not _is_echo("Khaminwa, khaminwa", set())
+
+
+def test_spoken_languages_ordered_by_share_of_speech():
+    from app.transcription import _spoken_languages
+
+    tagged = [(_seg(0, 3, " Good morning."), "en"), (_seg(3, 20, " Habari."), "sw"), (_seg(20, 21, " "), "en")]
+    assert _spoken_languages(tagged) == "sw+en"
+    assert _spoken_languages([(_seg(0, 3, " Hello."), "en")]) == "en"
+
+
+def test_temperature_fallback_counts_as_doubtful_however_it_scored():
+    """A sampled (temperature > 0) reading can score well by chance — the real
+    Swahili test clip once came back as "I have no idea what to do." that way."""
+    lucky = _seg(0.8, 4.3, " I have no idea what to do. I have no idea what to do.", lp=-0.5)
+    lucky.temperature = 1.0
+    p, calls = _reconsider_provider({"sw": [_seg(0.8, 4.3, " Ndio mnaniskia.", lp=-0.67)]})
+    out = p._reconsider([0.0] * 16000 * 5, [(lucky, "en")], {"language": "en"})
+    assert [(s.text.strip(), lang) for s, lang in out] == [("Ndio mnaniskia.", "sw")]
+
+
+def test_second_opinion_rereads_the_whole_speech_clip():
+    """A misread segment's timestamps are as made-up as its text (it ended at
+    3.98 s on speech running to 4.86 s), so the clip it came from is re-read."""
+    p, calls = _reconsider_provider({"sw": [_seg(0.9, 4.8, " Ndio mnaniskia, najaribu kuona kama kiswahili itafanya kazi.",
+                                              lp=-0.65)]})
+    tagged = [(_seg(0.82, 2.1, " I'm going to go.", lp=-1.3), "en"), (_seg(2.1, 3.98, " To Neskia.", lp=-1.1), "en"),
+              (_seg(6.0, 9.0, " Good morning.", lp=-0.2), "en")]
+    out = p._reconsider([0.0] * 16000 * 10, tagged, {"language": "en"}, clips=[[0.62, 4.86], [5.8, 9.2]])
+    assert calls[0]["clip_timestamps"] == [0.62, 4.86]
+    assert [(s.text.strip(), lang) for s, lang in out] == [
+        ("Ndio mnaniskia, najaribu kuona kama kiswahili itafanya kazi.", "sw"), ("Good morning.", "en")]

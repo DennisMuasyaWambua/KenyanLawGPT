@@ -141,6 +141,7 @@ func (s *Server) Register(r *gin.Engine) {
 	member.GET("/archives/:id/shares", perm(rbac.PermDocumentsView), s.GetArchiveShares)
 	member.PUT("/archives/:id/shares", perm(rbac.PermDocumentsUpload), s.SetArchiveShares)
 	member.GET("/drafts", perm(rbac.PermDocumentsView), s.ListDrafts)
+	member.PUT("/drafts/:id", perm(rbac.PermDraftingCreate), s.UpdateDraft)
 
 	member.POST("/research/query", perm(rbac.PermResearchQuery), s.ResearchQuery)
 	member.POST("/research/reason", perm(rbac.PermResearchReason), s.ResearchReason)

@@ -27,9 +27,7 @@ TENANT_B = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
 MARKER_A = "MWANGI-CONFIDENTIAL-ALPHA settlement floor KES 1,400,000"
 MARKER_B = "ODHIAMBO-CONFIDENTIAL-BRAVO settlement ceiling KES 9,900,000"
 
-TENANT_MIGRATION = (
-    Path(__file__).resolve().parents[3] / "infra" / "migrations" / "tenant" / "0001_init.sql"
-)
+TENANT_MIGRATIONS = Path(__file__).resolve().parents[3] / "infra" / "migrations" / "tenant"
 
 
 @pytest.fixture(scope="module")
@@ -59,16 +57,16 @@ def env(event_loop):
         embedder = HashingEmbedder(cfg.embedding_dim)
         retriever = RetrievalOrchestrator(pool, graph, embedder, MockProvider(), cfg)
 
-        ddl = TENANT_MIGRATION.read_text()
         docs = {}
         for tid, marker in ((TENANT_A, MARKER_A), (TENANT_B, MARKER_B)):
             schema = schema_for(tid)
             async with pool.acquire() as conn:
                 await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
                 await conn.execute(f'CREATE SCHEMA "{schema}"')
-                async with conn.transaction():
-                    await conn.execute(f'SET LOCAL search_path = "{schema}", public')
-                    await conn.execute(ddl)
+                for migration in sorted(TENANT_MIGRATIONS.glob("*.sql")):
+                    async with conn.transaction():
+                        await conn.execute(f'SET LOCAL search_path = "{schema}", public')
+                        await conn.execute(migration.read_text())
             doc_id = str(uuid.uuid4())
             user_id = str(uuid.uuid4())
             async with dbx.tenant_tx(pool, tid) as conn:

@@ -1834,6 +1834,66 @@
     "description": "Requires RBAC permission `PermDraftingCreate`."
    }
   },
+  "/api/v1/drafts/{id}": {
+   "put": {
+    "tags": [
+     "Documents"
+    ],
+    "summary": "PUT /api/v1/drafts/{id}",
+    "operationId": "put__api_v1_drafts_id",
+    "responses": {
+     "200": {
+      "description": "Success"
+     },
+     "401": {
+      "description": "Missing/invalid token"
+     },
+     "403": {
+      "description": "Forbidden (role/permission or tenant mismatch)"
+     }
+    },
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/TenantSlug"
+     },
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "security": [
+     {
+      "bearerAuth": []
+     }
+    ],
+    "description": "Save edits to a draft. Requires RBAC permission `PermDraftingCreate`.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "content"
+        ],
+        "properties": {
+         "title": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/drafts": {
    "get": {
     "tags": [

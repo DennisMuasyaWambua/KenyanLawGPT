@@ -40,8 +40,9 @@ from .ingestion.tenant_ingest import TenantIngestor
 from .llm import make_llm
 from .logging_setup import init as log_init, log, trace_id_var
 from .reasoning import ReasoningEngine
+from .reembed import stale_vector_count
 from .retrieval import RankedChunk, RetrievalOrchestrator
-from .tenancy import TenantValidationError, validate_tenant_id
+from .tenancy import TenantValidationError, validate_tenant_id, viewer_from_metadata, viewer_var
 
 RPC_COUNTER = Counter("wakili_ai_rpcs_total", "RPCs handled", ["method", "status"])
 
@@ -80,6 +81,7 @@ async def check_tenant(tenant_ctx: common_pb2.TenantContext, context: grpc.aio.S
     canonical UUID AND equal the authenticated channel metadata."""
     md = {k.lower(): v for k, v in context.invocation_metadata() or ()}
     trace_id_var.set(md.get("x-trace-id", ""))
+    viewer_var.set(viewer_from_metadata(md))
     try:
         tid = validate_tenant_id(tenant_ctx.tenant_id)
         meta_tid = validate_tenant_id(md.get("x-tenant-id", ""))
@@ -125,6 +127,7 @@ class RetrievalService(retrieval_pb2_grpc.RetrievalServiceServicer):
                 top_k=request.top_k or 12,
                 include_superseded=request.include_superseded,
                 file_id=request.file_id or None,
+                as_of=request.as_of or None,
             )
             t1 = time.perf_counter()
             # answer_with_judge no-ops unless ENABLE_JUDGE_REASONING and the
@@ -155,6 +158,7 @@ class RetrievalService(retrieval_pb2_grpc.RetrievalServiceServicer):
                 top_k=request.top_k or 12,
                 include_superseded=request.include_superseded,
                 file_id=request.file_id or None,
+                as_of=request.as_of or None,
             )
             t1 = time.perf_counter()
             yield retrieval_pb2.RetrievalEvent(
@@ -251,15 +255,17 @@ class DraftingService(drafting_pb2_grpc.DraftingServiceServicer):
         tid = await check_tenant(request.tenant, context)
         doc_type = _DOCTYPE_TO_KEY.get(request.doc_type, "correspondence")
         try:
-            stream, citations = await self.engine.draft(
+            stream, citations, warnings = await self.engine.draft(
                 tid, doc_type, request.instructions,
                 file_id=request.file_id or None,
                 template_id=request.template_id or None,
                 context_query=request.context_query or None,
+                opposing_party=request.opposing_party,
             )
             async for token in stream:
                 yield drafting_pb2.DraftChunk(text=token, is_final=False)
-            final = drafting_pb2.DraftChunk(is_final=True, draft_id=str(uuid.uuid4()))
+            final = drafting_pb2.DraftChunk(is_final=True, draft_id=str(uuid.uuid4()),
+                                            warnings=warnings)
             for c in citations:
                 final.citations.append(chunk_to_proto(c).provenance)
             RPC_COUNTER.labels("DraftDocument", "ok").inc()
@@ -358,6 +364,18 @@ class IngestionService(ingestion_pb2_grpc.IngestionServiceServicer):
             await context.abort(grpc.StatusCode.INTERNAL, "erasure cascade failed")
 
 
+def config_warnings(cfg: Config, embedder_name: str) -> list[str]:
+    """Settings that are fine for a demo and wrong for real users."""
+    if cfg.env != "prod":
+        return []
+    out = []
+    if cfg.ingest_offline_samples:
+        out.append("INGEST_OFFLINE_SAMPLES is on: public law is a few built-in sample excerpts")
+    if embedder_name.startswith("hash"):
+        out.append("no VOYAGE_API_KEY: search matches hashed words, not meaning")
+    return out
+
+
 # --- assembly -----------------------------------------------------------------
 
 class App:
@@ -370,6 +388,7 @@ class App:
         self.auto_update = None
         self.recordings = None
         self.server = None
+        self.warnings: list[str] = []
 
     async def build_server(self) -> grpc.aio.Server:
         self.pool = await dbx.init_pool(self.cfg.database_url)
@@ -396,6 +415,17 @@ class App:
         self.firm_queue = FirmIngestQueue(ingestor, self.cfg)
         self.auto_update = AutoUpdateWatcher(self.pool, pipeline, self.cfg)
         self.recordings = RecordingProcessor(self.pool, self.cfg, transcriber=transcriber)
+
+        self.warnings = config_warnings(self.cfg, embedder.name)
+        try:
+            stale = await stale_vector_count(self.pool, embedder.name)
+            if stale:
+                self.warnings.append(f"{stale} chunk(s) were embedded by another model; "
+                                     "search quality suffers until `python -m app.reembed` is run")
+        except Exception:
+            log().exception("could not check embedding models")
+        for warning in self.warnings:
+            log().warning("configuration: %s", warning)
 
         server = grpc.aio.server()
         retrieval_pb2_grpc.add_RetrievalServiceServicer_to_server(RetrievalService(retriever), server)
@@ -424,7 +454,7 @@ class App:
             try:
                 async with self.pool.acquire() as conn:
                     await conn.fetchval("SELECT 1")
-                return web.json_response({"status": "ok"})
+                return web.json_response({"status": "ok", "warnings": self.warnings})
             except Exception as exc:
                 return web.json_response({"status": "degraded", "error": str(exc)}, status=503)
 

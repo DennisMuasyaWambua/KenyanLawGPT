@@ -31,6 +31,14 @@ def _has_word(q: str, words: tuple[str, ...]) -> bool:
     return any(re.search(r"\b" + re.escape(w) + r"s?\b", q) for w in words)
 
 
+def _source_label(citation: Optional[str], title: Optional[str]) -> str:
+    """How a source is named to the reader. A bare report reference such as
+    "[2013] eKLR" does not say which case it is, so the title is used instead."""
+    if citation and not citation.startswith("["):
+        return citation
+    return title or citation or ""
+
+
 @dataclass
 class RankedChunk:
     chunk_id: str
@@ -93,26 +101,30 @@ class RetrievalOrchestrator:
         include_superseded: bool = False,
         file_id: Optional[str] = None,
         as_of: Optional[str] = None,
+        file_scope: Optional[str] = None,
     ) -> tuple[list[RankedChunk], str]:
+        """``file_scope`` confines firm documents (see db._file_scope_sql)."""
         # Intent (possibly an LLM call) only re-weights scores at the end, so it
         # runs alongside the embedding and both searches instead of ahead of them.
         intent_task = asyncio.ensure_future(self.classify_intent(query))
         try:
             return await self._retrieve(intent_task, tenant_id, query, top_k,
-                                        include_superseded, file_id, as_of)
+                                        include_superseded, file_id, as_of, file_scope)
         finally:
             intent_task.cancel()  # no-op once awaited; stops it on an early error
 
     async def _retrieve(self, intent_task: asyncio.Future, tenant_id: str, query: str, top_k: int,
                         include_superseded: bool, file_id: Optional[str],
-                        as_of: Optional[str]) -> tuple[list[RankedChunk], str]:
-        [qvec] = await self.embedder.embed([query])
+                        as_of: Optional[str],
+                        file_scope: Optional[str]) -> tuple[list[RankedChunk], str]:
+        [qvec] = await self.embedder.embed([query], input_type="query")
         fetch_n = max(top_k, 8)
 
         async def tenant_search() -> list[dict[str, Any]]:
             async with dbx.tenant_tx(self.pool, tenant_id) as conn:
-                dense = await dbx.search_tenant_chunks(conn, qvec, fetch_n)
-                lexical = await self._lexical(dbx.search_tenant_chunks_lexical(conn, query, fetch_n))
+                dense = await dbx.search_tenant_chunks(conn, qvec, fetch_n, file_scope)
+                lexical = await self._lexical(
+                    dbx.search_tenant_chunks_lexical(conn, query, fetch_n, file_scope))
             return rrf_fuse(dense, lexical)
 
         async def public_search() -> list[dict[str, Any]]:
@@ -140,7 +152,8 @@ class RetrievalOrchestrator:
         for r in public_rows:
             status = r.get("status") or "current"
             score = float(r["score"])
-            score *= 1.0 if status == "current" else (1.0 if include_superseded else 0.45)
+            if status not in dbx.IN_FORCE_STATUSES and not include_superseded:
+                score *= 0.45
             if intent == "statute_lookup" and r.get("doc_type") == "statute":
                 score *= 1.15
             if intent == "case_law_research" and r.get("doc_type") in ("case_law", "judgment"):
@@ -150,7 +163,7 @@ class RetrievalOrchestrator:
             chunks.append(RankedChunk(
                 chunk_id=str(r["chunk_id"]), text=text, score=score,
                 source_type="PUBLIC", source_id=r["doc_id"],
-                citation=r.get("citation") or r.get("title") or "",
+                citation=_source_label(r.get("citation"), r.get("title")),
                 source_url=r.get("source_url") or "", status=status,
                 court=r.get("court") or "", year=int(r.get("year") or 0),
                 metadata={"title": r.get("title") or "", "doc_type": r.get("doc_type") or ""},
@@ -242,8 +255,10 @@ class RetrievalOrchestrator:
             "--- CONTEXT ---\n" + "\n\n".join(ctx_lines) + "\n--- END CONTEXT ---\n"
             + judge_block +
             "\nAnswer the question for a Kenyan legal audience. Cite sources inline as [n] "
-            "matching the context numbering. If a source is marked superseded/overturned, "
-            "say so explicitly rather than presenting it as current law. If the context is "
+            "matching the context numbering. If a source is marked superseded/overturned/"
+            "repealed, say so explicitly rather than presenting it as current law. A source "
+            "marked amended is still in force but its text may have changed, and one marked "
+            "distinguished is still law on its own facts: mention either. If the context is "
             "insufficient, say what is missing."
         )
         system = (

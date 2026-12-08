@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"os"
+	"strconv"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -66,6 +67,15 @@ func Ctx(ctx context.Context, tenantID, traceID string) context.Context {
 	return metadata.AppendToOutgoingContext(ctx,
 		"x-tenant-id", tenantID,
 		"x-trace-id", traceID,
+	)
+}
+
+// AsViewer names the signed-in user an AI call is made for. The AI service
+// shows no restricted document to a call that lacks it.
+func AsViewer(ctx context.Context, userID string, seesAll bool) context.Context {
+	return metadata.AppendToOutgoingContext(ctx,
+		"x-user-id", userID,
+		"x-user-sees-all", strconv.FormatBool(seesAll),
 	)
 }
 

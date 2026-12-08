@@ -188,11 +188,40 @@ func (s *Server) isSenior(c *gin.Context) bool {
 func (s *Server) ListDrafts(c *gin.Context) {
 	var drafts []repository.Draft
 	if s.withTenant(c, func(tx pgx.Tx) error {
-		d, err := repository.ListDrafts(c.Request.Context(), tx, c.Query("file_id"))
+		d, err := repository.ListDrafts(c.Request.Context(), tx, c.Query("file_id"),
+			s.claims(c).UserID(), s.isSenior(c))
 		drafts = d
 		return err
 	}) {
 		c.JSON(http.StatusOK, gin.H{"drafts": drafts})
+	}
+}
+
+// UpdateDraft saves the advocate's edits to a draft.
+func (s *Server) UpdateDraft(c *gin.Context) {
+	var in struct {
+		Title   string `json:"title"`
+		Content string `json:"content" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+	id := c.Param("id")
+	if _, err := uuid.Parse(id); err != nil {
+		badRequest(c, "invalid draft id")
+		return
+	}
+	if s.withTenant(c, func(tx pgx.Tx) error {
+		found, err := repository.UpdateDraft(c.Request.Context(), tx, id, in.Title, in.Content,
+			s.claims(c).UserID(), s.isSenior(c))
+		if err == nil && !found {
+			c.JSON(http.StatusNotFound, gin.H{"error": "draft not found"})
+			return errHandled
+		}
+		return err
+	}) {
+		c.JSON(http.StatusOK, gin.H{"ok": true})
 	}
 }
 

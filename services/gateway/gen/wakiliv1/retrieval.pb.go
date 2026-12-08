@@ -30,6 +30,7 @@ type TenantScopedQuery struct {
 	IncludeSuperseded bool                   `protobuf:"varint,5,opt,name=include_superseded,json=includeSuperseded,proto3" json:"include_superseded,omitempty"`       // surface amended/overturned law for historical questions
 	FileId            string                 `protobuf:"bytes,6,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`                                         // optional: bias retrieval toward a file's subgraph
 	TraceId           string                 `protobuf:"bytes,7,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`                                      // correlation id propagated from the frontend
+	AsOf              string                 `protobuf:"bytes,8,opt,name=as_of,json=asOf,proto3" json:"as_of,omitempty"`                                               // optional YYYY-MM-DD: public law in force on that date
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -109,6 +110,13 @@ func (x *TenantScopedQuery) GetFileId() string {
 func (x *TenantScopedQuery) GetTraceId() string {
 	if x != nil {
 		return x.TraceId
+	}
+	return ""
+}
+
+func (x *TenantScopedQuery) GetAsOf() string {
+	if x != nil {
+		return x.AsOf
 	}
 	return ""
 }
@@ -264,7 +272,7 @@ var File_wakili_v1_retrieval_proto protoreflect.FileDescriptor
 
 const file_wakili_v1_retrieval_proto_rawDesc = "" +
 	"\n" +
-	"\x19wakili/v1/retrieval.proto\x12\twakili.v1\x1a\x16wakili/v1/common.proto\"\x8c\x02\n" +
+	"\x19wakili/v1/retrieval.proto\x12\twakili.v1\x1a\x16wakili/v1/common.proto\"\xa1\x02\n" +
 	"\x11TenantScopedQuery\x120\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x18.wakili.v1.TenantContextR\x06tenant\x12\x14\n" +
 	"\x05query\x18\x02 \x01(\tR\x05query\x127\n" +
@@ -273,7 +281,8 @@ const file_wakili_v1_retrieval_proto_rawDesc = "" +
 	"\x05top_k\x18\x04 \x01(\x05R\x04topK\x12-\n" +
 	"\x12include_superseded\x18\x05 \x01(\bR\x11includeSuperseded\x12\x17\n" +
 	"\afile_id\x18\x06 \x01(\tR\x06fileId\x12\x19\n" +
-	"\btrace_id\x18\a \x01(\tR\atraceId\"\xb8\x01\n" +
+	"\btrace_id\x18\a \x01(\tR\atraceId\x12\x13\n" +
+	"\x05as_of\x18\b \x01(\tR\x04asOf\"\xb8\x01\n" +
 	"\rRankedContext\x12/\n" +
 	"\x06chunks\x18\x01 \x03(\v2\x17.wakili.v1.ContextChunkR\x06chunks\x12C\n" +
 	"\x11classified_intent\x18\x02 \x01(\x0e2\x16.wakili.v1.QueryIntentR\x10classifiedIntent\x12\x16\n" +

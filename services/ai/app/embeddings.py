@@ -22,8 +22,9 @@ _TOKEN_RE = re.compile(r"[a-z0-9']+")
 
 class EmbeddingProvider(Protocol):
     dim: int
+    name: str  # stored beside each vector; vectors from different models don't compare
 
-    async def embed(self, texts: Sequence[str]) -> list[list[float]]: ...
+    async def embed(self, texts: Sequence[str], input_type: str = "document") -> list[list[float]]: ...
 
 
 class HashingEmbedder:
@@ -31,6 +32,8 @@ class HashingEmbedder:
     hashing, L2-normalized). Gives genuine cosine-similarity behavior on
     shared vocabulary, which is enough for offline demos and for asserting
     isolation properties in tests."""
+
+    name = "hash-v1"
 
     def __init__(self, dim: int = 1024) -> None:
         self.dim = dim
@@ -47,28 +50,35 @@ class HashingEmbedder:
         norm = math.sqrt(sum(x * x for x in vec)) or 1.0
         return [x / norm for x in vec]
 
-    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+    async def embed(self, texts: Sequence[str], input_type: str = "document") -> list[list[float]]:
         return [self._embed_one(t) for t in texts]
 
 
 class VoyageEmbedder:
     """voyage-law-2 via the Voyage AI REST API (legal-domain embeddings)."""
 
+    BATCH = 128  # the API's limit on inputs per request
+
     def __init__(self, api_key: str, model: str, dim: int) -> None:
         self.api_key = api_key
         self.model = model
         self.dim = dim
+        self.name = f"voyage:{model}"
 
-    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+    async def embed(self, texts: Sequence[str], input_type: str = "document") -> list[list[float]]:
+        vectors: list[list[float]] = []
         async with httpx.AsyncClient(timeout=60) as client:
-            resp = await client.post(
-                "https://api.voyageai.com/v1/embeddings",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json={"model": self.model, "input": list(texts)},
-            )
-            resp.raise_for_status()
-            data = resp.json()["data"]
-        return [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
+            for start in range(0, len(texts), self.BATCH):
+                resp = await client.post(
+                    "https://api.voyageai.com/v1/embeddings",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json={"model": self.model, "input": list(texts[start:start + self.BATCH]),
+                          "input_type": input_type},
+                )
+                resp.raise_for_status()
+                data = resp.json()["data"]
+                vectors += [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
+        return vectors
 
 
 def make_embedder(cfg: Config) -> EmbeddingProvider:

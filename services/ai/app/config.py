@@ -82,14 +82,14 @@ class Config:
     # writes thousands of tokens of hidden reasoning first — far slower to the
     # first word of a research answer or a meeting's notes.
     gmi_cloud_model: str = field(default_factory=lambda: _env(
-        "GMI_CLOUD_MODEL", "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"))
+        "GMI_CLOUD_MODEL", "Qwen/Qwen3.5-122B-A10B"))
     # DeepSeek distill is a chain-of-thought model (emits <think>...</think>);
     # Qwen3-235B-Instruct is not. The provider strips reasoning only for the
     # former — see GMICloudProvider._is_reasoning_model.
     gmi_cloud_deepseek_model: str = field(default_factory=lambda: _env(
         "GMI_CLOUD_DEEPSEEK_MODEL", "deepseek-ai/DeepSeek-R1-Distill-Llama-70B"))
     gmi_cloud_qwen_model: str = field(default_factory=lambda: _env(
-        "GMI_CLOUD_QWEN_MODEL", "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"))
+        "GMI_CLOUD_QWEN_MODEL", "Qwen/Qwen3.5-122B-A10B"))
     # Guardrail: Qwen3 is a *paid* endpoint and GMI Cloud is external. Outside
     # prod, refuse GMI calls unless the operator attests (GMI_SYNTHETIC_DATA_OK)
     # that the loaded corpus is synthetic — no real client documents leave the

@@ -147,9 +147,9 @@ services:
       # GMI Cloud hosted models (DeepSeek-R1 distill vs Qwen3-235B evaluation).
       GMI_CLOUD_BASE_URL: ${GMI_CLOUD_BASE_URL:-https://api.gmi-serving.com/v1}
       GMI_CLOUD_API_KEY: ${GMI_CLOUD_API_KEY:-}
-      GMI_CLOUD_MODEL: ${GMI_CLOUD_MODEL:-Qwen/Qwen3-235B-A22B-Instruct-2507-FP8}
+      GMI_CLOUD_MODEL: ${GMI_CLOUD_MODEL:-Qwen/Qwen3.5-122B-A10B}
       GMI_CLOUD_DEEPSEEK_MODEL: ${GMI_CLOUD_DEEPSEEK_MODEL:-deepseek-ai/DeepSeek-R1-Distill-Llama-70B}
-      GMI_CLOUD_QWEN_MODEL: ${GMI_CLOUD_QWEN_MODEL:-Qwen/Qwen3-235B-A22B-Instruct-2507-FP8}
+      GMI_CLOUD_QWEN_MODEL: ${GMI_CLOUD_QWEN_MODEL:-Qwen/Qwen3.5-122B-A10B}
       GMI_SYNTHETIC_ONLY: ${GMI_SYNTHETIC_ONLY:-true}
       GMI_SYNTHETIC_DATA_OK: ${GMI_SYNTHETIC_DATA_OK:-false}
       # Multilingual speech-to-text. auto|whisper|openai|mock; cloud never auto.

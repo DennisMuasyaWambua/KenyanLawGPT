@@ -29,7 +29,7 @@ class _Graph:
 class _Embedder:
     dim = 4
 
-    async def embed(self, texts):
+    async def embed(self, texts, input_type="document"):
         return [[0.0] * 4 for _ in texts]
 
 
@@ -61,7 +61,7 @@ def slow_db(monkeypatch):
         await asyncio.sleep(DELAY)
         return [_public_row()]
 
-    async def tenant(conn, qvec, n):
+    async def tenant(conn, qvec, n, file_scope=None):
         await asyncio.sleep(DELAY)
         return []
 

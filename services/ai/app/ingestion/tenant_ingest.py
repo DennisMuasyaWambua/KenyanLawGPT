@@ -116,7 +116,8 @@ class TenantIngestor:
         async with dbx.tenant_tx(self.pool, tenant_id) as conn:
             await dbx.delete_chunks(conn, [archive_id])  # idempotent re-ingest
             await dbx.insert_chunks(conn, archive_id, chunks, embeddings,
-                                    metadata={"filename": filename})
+                                    metadata={"filename": filename},
+                                    embedding_model=self.embedder.name)
 
         yield ("GRAPHING", "updating tenant knowledge graph", 80)
         entities = extract_entities(text, filename)

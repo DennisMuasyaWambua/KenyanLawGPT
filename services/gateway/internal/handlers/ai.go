@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -47,6 +49,25 @@ func chunksJSON(chunks []*wakiliv1.ContextChunk) []gin.H {
 	return out
 }
 
+// aiCtx is the outgoing context for AI calls that read firm documents: besides
+// the tenant, it says who is asking so retrieval can honour restricted ones.
+func (s *Server) aiCtx(c *gin.Context) context.Context {
+	ctx := grpcclient.Ctx(c.Request.Context(), s.tenant(c).ID, middleware.TraceID(c))
+	return grpcclient.AsViewer(ctx, s.claims(c).UserID(), s.isSenior(c))
+}
+
+// validAsOf accepts an empty value or a YYYY-MM-DD date, answering 400 otherwise.
+func validAsOf(c *gin.Context, asOf string) bool {
+	if asOf == "" {
+		return true
+	}
+	if _, err := time.Parse(time.DateOnly, asOf); err != nil {
+		badRequest(c, "as_of must be a date written YYYY-MM-DD")
+		return false
+	}
+	return true
+}
+
 // ResearchQuery runs the hybrid vector+graph retrieval and returns the
 // synthesized answer with provenance-tagged citations.
 func (s *Server) ResearchQuery(c *gin.Context) {
@@ -55,13 +76,17 @@ func (s *Server) ResearchQuery(c *gin.Context) {
 		FileID          string `json:"file_id"`
 		TopK              int32  `json:"top_k"`
 		IncludeSuperseded bool   `json:"include_superseded"`
+		AsOf              string `json:"as_of"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		badRequest(c, err.Error())
 		return
 	}
+	if !validAsOf(c, in.AsOf) {
+		return
+	}
 	tenant := s.tenant(c)
-	ctx := grpcclient.Ctx(c.Request.Context(), tenant.ID, middleware.TraceID(c))
+	ctx := s.aiCtx(c)
 	resp, err := s.AI.Retrieval.Retrieve(ctx, &wakiliv1.TenantScopedQuery{
 		Tenant:            grpcclient.TC(tenant.ID, tenant.Plan, tenant.DataResidencyKE),
 		Query:             in.Query,
@@ -69,6 +94,7 @@ func (s *Server) ResearchQuery(c *gin.Context) {
 		IncludeSuperseded: in.IncludeSuperseded,
 		FileId:          in.FileID,
 		TraceId:           middleware.TraceID(c),
+		AsOf:              in.AsOf,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "ai service unavailable", "detail": err.Error()})
@@ -115,13 +141,17 @@ func (s *Server) ResearchQueryStream(c *gin.Context) {
 		FileID            string `json:"file_id"`
 		TopK              int32  `json:"top_k"`
 		IncludeSuperseded bool   `json:"include_superseded"`
+		AsOf              string `json:"as_of"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		badRequest(c, err.Error())
 		return
 	}
+	if !validAsOf(c, in.AsOf) {
+		return
+	}
 	tenant := s.tenant(c)
-	ctx := grpcclient.Ctx(c.Request.Context(), tenant.ID, middleware.TraceID(c))
+	ctx := s.aiCtx(c)
 	stream, err := s.AI.Retrieval.RetrieveStream(ctx, &wakiliv1.TenantScopedQuery{
 		Tenant:            grpcclient.TC(tenant.ID, tenant.Plan, tenant.DataResidencyKE),
 		Query:             in.Query,
@@ -129,6 +159,7 @@ func (s *Server) ResearchQueryStream(c *gin.Context) {
 		IncludeSuperseded: in.IncludeSuperseded,
 		FileId:            in.FileID,
 		TraceId:           middleware.TraceID(c),
+		AsOf:              in.AsOf,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "ai service unavailable", "detail": err.Error()})
@@ -172,7 +203,7 @@ func (s *Server) ResearchReasonStream(c *gin.Context) {
 		return
 	}
 	tenant := s.tenant(c)
-	ctx := grpcclient.Ctx(c.Request.Context(), tenant.ID, middleware.TraceID(c))
+	ctx := s.aiCtx(c)
 	stream, err := s.AI.Reasoning.ReasonStream(ctx, &wakiliv1.ReasoningRequest{
 		Tenant:            grpcclient.TC(tenant.ID, tenant.Plan, tenant.DataResidencyKE),
 		Query:             in.Query,
@@ -231,7 +262,7 @@ func (s *Server) ResearchReason(c *gin.Context) {
 		return
 	}
 	tenant := s.tenant(c)
-	ctx := grpcclient.Ctx(c.Request.Context(), tenant.ID, middleware.TraceID(c))
+	ctx := s.aiCtx(c)
 	resp, err := s.AI.Reasoning.Reason(ctx, &wakiliv1.ReasoningRequest{
 		Tenant:            grpcclient.TC(tenant.ID, tenant.Plan, tenant.DataResidencyKE),
 		Query:             in.Query,
@@ -266,7 +297,8 @@ func (s *Server) DraftStream(c *gin.Context) {
 		Instructions string `json:"instructions" binding:"required"`
 		FileID     string `json:"file_id"`
 		TemplateID   string `json:"template_id"`
-		ContextQuery string `json:"context_query"`
+		ContextQuery  string `json:"context_query"`
+		OpposingParty string `json:"opposing_party"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		badRequest(c, err.Error())
@@ -280,15 +312,16 @@ func (s *Server) DraftStream(c *gin.Context) {
 	tenant := s.tenant(c)
 	userID := s.claims(c).UserID()
 
-	ctx := grpcclient.Ctx(c.Request.Context(), tenant.ID, middleware.TraceID(c))
+	ctx := s.aiCtx(c)
 	stream, err := s.AI.Drafting.DraftDocument(ctx, &wakiliv1.DraftRequest{
 		Tenant:       grpcclient.TC(tenant.ID, tenant.Plan, tenant.DataResidencyKE),
 		DocType:      docType,
 		Instructions: in.Instructions,
 		FileId:     in.FileID,
 		TemplateId:   in.TemplateID,
-		ContextQuery: in.ContextQuery,
-		TraceId:      middleware.TraceID(c),
+		ContextQuery:  in.ContextQuery,
+		OpposingParty: in.OpposingParty,
+		TraceId:       middleware.TraceID(c),
 	})
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "ai service unavailable", "detail": err.Error()})
@@ -298,6 +331,8 @@ func (s *Server) DraftStream(c *gin.Context) {
 	sse := startSSE(c)
 	var full strings.Builder
 	var citations []*wakiliv1.Provenance
+	var warnings []string
+	interrupted := false
 	for {
 		chunk, err := stream.Recv()
 		if err == io.EOF {
@@ -305,25 +340,36 @@ func (s *Server) DraftStream(c *gin.Context) {
 		}
 		if err != nil {
 			logging.L(c.Request.Context()).Error("draft stream", "err", err)
-			sse("error", gin.H{"error": "stream interrupted"})
-			return
+			interrupted = true
+			break
 		}
 		if chunk.Text != "" {
 			full.WriteString(chunk.Text)
 			sse("", gin.H{"text": chunk.Text})
 		}
 		if chunk.IsFinal {
-			citations = chunk.Citations
+			citations, warnings = chunk.Citations, chunk.Warnings
 		}
 	}
+	if interrupted && full.Len() == 0 {
+		sse("error", gin.H{"error": "the draft could not be generated, please try again"})
+		return
+	}
+	if interrupted {
+		warnings = append(warnings, "Drafting was interrupted: this draft is INCOMPLETE.")
+	}
 
-	// Persist the completed draft with its provenance-tagged citations.
+	// Persist the draft with its sources, even if the browser has gone away.
 	draftID := uuid.NewString()
 	citJSON := make([]gin.H, 0, len(citations))
 	for _, p := range citations {
 		citJSON = append(citJSON, provenanceJSON(p))
 	}
 	citBuf, _ := json.Marshal(citJSON)
+	if warnings == nil {
+		warnings = []string{}
+	}
+	warnBuf, _ := json.Marshal(warnings)
 	title := in.Title
 	if title == "" {
 		label := strings.ReplaceAll(strings.ToLower(in.DocType), "_", " ")
@@ -333,13 +379,19 @@ func (s *Server) DraftStream(c *gin.Context) {
 	if in.FileID != "" {
 		fileID = &in.FileID
 	}
-	if err := s.DB.WithTenant(c.Request.Context(), tenant.ID, tenant.SchemaName, func(tx pgx.Tx) error {
-		return repository.InsertDraft(c.Request.Context(), tx, &repository.Draft{
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
+	defer cancel()
+	saved := true
+	if err := s.DB.WithTenant(saveCtx, tenant.ID, tenant.SchemaName, func(tx pgx.Tx) error {
+		return repository.InsertDraft(saveCtx, tx, &repository.Draft{
 			ID: draftID, FileID: fileID, DocType: strings.ToLower(in.DocType),
-			Title: title, Content: full.String(), Citations: citBuf, CreatedBy: userID,
+			Title: title, Content: full.String(), Citations: citBuf, Warnings: warnBuf,
+			CreatedBy: userID,
 		})
 	}); err != nil {
 		logging.L(c.Request.Context()).Error("persist draft", "err", err)
+		saved, draftID = false, ""
+		warnings = append(warnings, "This draft could NOT be saved. Copy or download it before leaving the page.")
 	}
-	sse("done", gin.H{"draft_id": draftID, "citations": citJSON})
+	sse("done", gin.H{"draft_id": draftID, "saved": saved, "citations": citJSON, "warnings": warnings})
 }

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -198,43 +199,70 @@ func ArchiveIDsForSubject(ctx context.Context, tx pgx.Tx, subjectType, subjectID
 }
 
 type Draft struct {
-	ID        string    `json:"id"`
-	FileID  *string   `json:"file_id"`
-	DocType   string    `json:"doc_type"`
-	Title     string    `json:"title"`
-	Content   string    `json:"content"`
-	Citations []byte    `json:"citations"` // JSON array of provenance objects
-	CreatedBy string    `json:"created_by"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string          `json:"id"`
+	FileID    *string         `json:"file_id"`
+	DocType   string          `json:"doc_type"`
+	Title     string          `json:"title"`
+	Content   string          `json:"content"`
+	Citations json.RawMessage `json:"citations"` // provenance objects, in [n] order
+	Warnings  json.RawMessage `json:"warnings"`
+	CreatedBy string          `json:"created_by"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt *time.Time      `json:"updated_at"`
 }
 
 func InsertDraft(ctx context.Context, tx pgx.Tx, d *Draft) error {
 	_, err := tx.Exec(ctx,
-		"INSERT INTO drafts (id, file_id, doc_type, title, content, citations, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-		d.ID, d.FileID, d.DocType, d.Title, d.Content, d.Citations, d.CreatedBy)
+		"INSERT INTO drafts (id, file_id, doc_type, title, content, citations, warnings, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+		d.ID, d.FileID, d.DocType, d.Title, d.Content, d.Citations, d.Warnings, d.CreatedBy)
 	return err
 }
 
-func ListDrafts(ctx context.Context, tx pgx.Tx, fileID string) ([]Draft, error) {
-	q := "SELECT id, file_id, doc_type, title, content, citations, created_by, created_at FROM drafts"
-	args := []any{}
+// draftVisible limits drafts to those whose sources the caller may all see: a
+// draft built from a restricted document can repeat what is in it. $1 is the
+// caller's user id, $2 whether they are senior.
+const draftVisible = `(d.created_by = $1 OR $2 OR NOT EXISTS (
+	SELECT 1 FROM jsonb_array_elements(d.citations) c
+	JOIN archives a ON a.id::text = c->>'source_id'
+	WHERE c->>'source_type' = 'SOURCE_TYPE_TENANT_PRIVATE'
+	  AND a.restricted AND a.uploaded_by <> $1
+	  AND NOT EXISTS (SELECT 1 FROM archive_shares s WHERE s.archive_id = a.id AND s.user_id = $1)))`
+
+func ListDrafts(ctx context.Context, tx pgx.Tx, fileID, userID string, senior bool) ([]Draft, error) {
+	q := `SELECT d.id, d.file_id, d.doc_type, d.title, d.content, d.citations, d.warnings,
+		d.created_by, d.created_at, d.updated_at FROM drafts d WHERE ` + draftVisible
+	args := []any{userID, senior}
 	if fileID != "" {
-		q += " WHERE file_id=$1"
+		q += " AND d.file_id = $3"
 		args = append(args, fileID)
 	}
-	q += " ORDER BY created_at DESC LIMIT 100"
+	q += " ORDER BY d.created_at DESC LIMIT 100"
 	rows, err := tx.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Draft
+	out := []Draft{}
 	for rows.Next() {
 		var d Draft
-		if err := rows.Scan(&d.ID, &d.FileID, &d.DocType, &d.Title, &d.Content, &d.Citations, &d.CreatedBy, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.FileID, &d.DocType, &d.Title, &d.Content, &d.Citations,
+			&d.Warnings, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// UpdateDraft saves an edit. It reports false when there is no such draft or
+// the caller may not see it.
+func UpdateDraft(ctx context.Context, tx pgx.Tx, id, title, content, userID string, senior bool) (bool, error) {
+	tag, err := tx.Exec(ctx,
+		`UPDATE drafts d SET title = COALESCE(NULLIF($4, ''), d.title), content = $5, updated_at = now()
+		 WHERE d.id = $3 AND `+draftVisible,
+		userID, senior, id, title, content)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }

@@ -194,6 +194,9 @@ class Config:
     # instead of paying the primary's timeout on every request.
     llm_primary_cooldown_seconds: int = field(default_factory=lambda: int(_env("LLM_PRIMARY_COOLDOWN_SECONDS", "300")))
 
+    # Context window for Ollama, in tokens (prompt and answer together).
+    ollama_num_ctx: int = field(default_factory=lambda: _env_int("OLLAMA_NUM_CTX", 8192))
+
     # Embeddings — voyage-law-2 (legal-domain, 1024-dim) when a key is present,
     # otherwise a deterministic hashing embedder so dev/tests run offline.
     embedding_provider: str = field(default_factory=lambda: _env("EMBEDDING_PROVIDER", "auto"))  # auto|voyage|hash

@@ -191,11 +191,12 @@ async function streamSSE(path: string, body: unknown, onEvent: (event: string, p
   }
 }
 
-// Streaming draft: tokens as they're written, then the saved draft + citations.
+// Streaming draft: tokens as they're written, then sources, warnings and
+// whether the draft was saved.
 export async function streamDraft(
   body: Record<string, unknown>,
   onText: (t: string) => void,
-  onDone: (payload: { draft_id: string; citations: any[] }) => void,
+  onDone: (payload: { draft_id: string; saved: boolean; citations: any[]; warnings: string[] }) => void,
   onError: (msg: string) => void
 ) {
   try {

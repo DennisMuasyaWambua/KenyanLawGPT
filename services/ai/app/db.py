@@ -14,7 +14,75 @@ from typing import Any, AsyncIterator, Optional, Sequence
 
 import asyncpg
 
-from .tenancy import schema_for
+from .tenancy import Viewer, schema_for, viewer_var
+
+# Treatments after which a public document is still law. An amended Act and a
+# distinguished case remain in force; repealed, overturned and superseded do not.
+IN_FORCE_STATUSES = ("current", "amended", "distinguished")
+_IN_FORCE_SQL = "d.status IN (" + ", ".join(f"'{s}'" for s in IN_FORCE_STATUSES) + ")"
+
+
+def _visible_sql(user_param: int, all_param: int) -> str:
+    """The firm documents a viewer may use: never a replaced version, and a
+    restricted one only for its uploader, people it is shared with, or the
+    Managing Partner. Mirrors the gateway's ListArchives."""
+    return f"""d.superseded = false
+             AND (d.restricted = false OR ${all_param}::boolean OR d.uploaded_by = ${user_param}::uuid
+                  OR EXISTS (SELECT 1 FROM archive_shares s
+                             WHERE s.archive_id = d.id AND s.user_id = ${user_param}::uuid))"""
+
+
+def _any_word_tsquery(param: int) -> str:
+    """A tsquery matching ANY meaningful word of the question. Requiring all of
+    them (websearch_to_tsquery) left ordinary questions with no hits at all."""
+    return f"CAST(replace(plainto_tsquery('english', ${param})::text, '&', '|') AS tsquery)"
+
+
+_KEYWORD_CANDIDATES = 200
+
+
+def _keyword_search_sql(select: str, source: str) -> str:
+    """Any-word search over the stored search_tsv column, ranked in two steps to
+    stay fast: take the best candidates by ts_rank, then put first those that
+    contain more distinct words of the question, closer together (ts_rank_cd).
+    $1 = question, $2 = limit."""
+    return f"""
+        WITH candidates AS MATERIALIZED (
+            SELECT {select}, search_tsv, q AS terms, ts_rank(search_tsv, q, 1) AS score
+            {source} AND search_tsv @@ q
+            ORDER BY score DESC
+            LIMIT {_KEYWORD_CANDIDATES})
+        SELECT * FROM candidates c
+        ORDER BY (SELECT count(*) FROM unnest(tsvector_to_array(to_tsvector('english', $1))) word
+                  WHERE c.search_tsv @@ CAST(quote_literal(word) AS tsquery)) DESC,
+                 ts_rank_cd(c.search_tsv, c.terms) DESC, score DESC
+        LIMIT $2"""
+
+
+async def hidden_archive_ids(conn: asyncpg.Connection, ids: Sequence[str]) -> set[str]:
+    """Which of these ids are firm documents the current viewer may not use."""
+    viewer: Viewer = viewer_var.get()
+    rows = await conn.fetch(
+        f"""SELECT d.id::text AS id FROM archives d
+            WHERE d.id::text = ANY($1::text[]) AND ({_visible_sql(2, 3)}) IS NOT TRUE""",
+        list(ids), viewer.user_id, viewer.sees_all,
+    )
+    return {r["id"] for r in rows}
+
+
+async def restricted_archive_ids(conn: asyncpg.Connection, ids: Sequence[str]) -> set[str]:
+    """Which of these ids are restricted away from the current viewer. Unlike
+    hidden_archive_ids, an older version of an open document does not count."""
+    viewer: Viewer = viewer_var.get()
+    rows = await conn.fetch(
+        """SELECT d.id::text AS id FROM archives d
+           WHERE d.id::text = ANY($1::text[]) AND d.restricted AND NOT $3::boolean
+             AND d.uploaded_by IS DISTINCT FROM $2::uuid
+             AND NOT EXISTS (SELECT 1 FROM archive_shares s
+                             WHERE s.archive_id = d.id AND s.user_id = $2::uuid)""",
+        list(ids), viewer.user_id, viewer.sees_all,
+    )
+    return {r["id"] for r in rows}
 
 
 def _as_date(value):
@@ -55,15 +123,17 @@ async def insert_chunks(
     chunks: Sequence[str],
     embeddings: Sequence[Sequence[float]],
     metadata: Optional[dict] = None,
+    embedding_model: str = "",
 ) -> int:
     meta = json.dumps(metadata or {})
     rows = [
-        (archive_id, i, chunk, vec_literal(emb), meta)
+        (archive_id, i, chunk, vec_literal(emb), meta, embedding_model)
         for i, (chunk, emb) in enumerate(zip(chunks, embeddings))
     ]
     await conn.executemany(
-        """INSERT INTO archive_chunks (archive_id, chunk_index, chunk_text, embedding, metadata)
-           VALUES ($1, $2, $3, $4::vector, $5::jsonb)""",
+        """INSERT INTO archive_chunks (archive_id, chunk_index, chunk_text, embedding, metadata,
+                                       embedding_model)
+           VALUES ($1, $2, $3, $4::vector, $5::jsonb, $6)""",
         rows,
     )
     return len(rows)
@@ -78,40 +148,49 @@ async def delete_chunks(conn: asyncpg.Connection, archive_ids: Sequence[str]) ->
     return int(result.split()[-1])
 
 
+def _file_scope_sql(param: int) -> str:
+    """With a file id, only that file's documents and ones attached to no file.
+    With '' only unattached ones. With NULL, no restriction."""
+    return (f"(${param}::text IS NULL OR d.file_id IS NULL "
+            f"OR d.file_id::text = ${param}::text)")
+
+
 async def search_tenant_chunks(
-    conn: asyncpg.Connection, query_vec: Sequence[float], top_k: int
+    conn: asyncpg.Connection, query_vec: Sequence[float], top_k: int,
+    file_scope: Optional[str] = None,
 ) -> list[dict[str, Any]]:
+    viewer = viewer_var.get()
     rows = await conn.fetch(
-        """SELECT c.id::text AS chunk_id, c.archive_id::text AS archive_id, c.chunk_text,
+        f"""SELECT c.id::text AS chunk_id, c.archive_id::text AS archive_id, c.chunk_text,
                   c.metadata::text AS metadata,
                   1 - (c.embedding <=> $1::vector) AS score,
                   d.filename, d.doc_kind
            FROM archive_chunks c
            JOIN archives d ON d.id = c.archive_id
            WHERE c.embedding IS NOT NULL
+             AND {_visible_sql(3, 4)}
+             AND {_file_scope_sql(5)}
            ORDER BY c.embedding <=> $1::vector
            LIMIT $2""",
-        vec_literal(query_vec), top_k,
+        vec_literal(query_vec), top_k, viewer.user_id, viewer.sees_all, file_scope,
     )
     return [dict(r) for r in rows]
 
 
 async def search_tenant_chunks_lexical(
-    conn: asyncpg.Connection, query: str, top_k: int
+    conn: asyncpg.Connection, query: str, top_k: int, file_scope: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Full-text counterpart of search_tenant_chunks (same row shape)."""
+    viewer = viewer_var.get()
     rows = await conn.fetch(
-        """SELECT c.id::text AS chunk_id, c.archive_id::text AS archive_id, c.chunk_text,
-                  c.metadata::text AS metadata,
-                  ts_rank_cd(to_tsvector('english', c.chunk_text), q) AS score,
-                  d.filename, d.doc_kind
-           FROM archive_chunks c
-           JOIN archives d ON d.id = c.archive_id,
-                websearch_to_tsquery('english', $1) q
-           WHERE to_tsvector('english', c.chunk_text) @@ q
-           ORDER BY score DESC
-           LIMIT $2""",
-        query, top_k,
+        _keyword_search_sql(
+            """c.id::text AS chunk_id, c.archive_id::text AS archive_id, c.chunk_text,
+               c.metadata::text AS metadata, d.filename, d.doc_kind""",
+            f"""FROM archive_chunks c
+                JOIN archives d ON d.id = c.archive_id,
+                     {_any_word_tsquery(1)} AS q
+                WHERE {_visible_sql(3, 4)} AND {_file_scope_sql(5)}"""),
+        query, top_k, viewer.user_id, viewer.sees_all, file_scope,
     )
     return [dict(r) for r in rows]
 
@@ -147,7 +226,7 @@ async def search_public_chunks(
                           d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status
                    FROM public.public_vectors v
                    JOIN public.public_documents d ON d.doc_id = v.doc_id
-                   WHERE ($3 OR d.status = 'current')
+                   WHERE ($3 OR """ + _IN_FORCE_SQL + """)
                    ORDER BY v.embedding <=> $1::vector
                    LIMIT $2""",
                 vec_literal(query_vec), top_k, include_superseded,
@@ -161,24 +240,20 @@ async def search_public_chunks_lexical(
     """Full-text counterpart of search_public_chunks (same row shape and the
     same status / as_of filters)."""
     cols = """v.id::text AS chunk_id, v.doc_id, v.chunk_text, v.metadata::text AS metadata,
-              ts_rank_cd(to_tsvector('english', v.chunk_text), q) AS score,
               d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status"""
-    base = """FROM public.public_vectors v
-              JOIN public.public_documents d ON d.doc_id = v.doc_id,
-                   websearch_to_tsquery('english', $1) q
-              WHERE to_tsvector('english', v.chunk_text) @@ q"""
+    base = f"""FROM public.public_vectors v
+               JOIN public.public_documents d ON d.doc_id = v.doc_id,
+                    {_any_word_tsquery(1)} AS q"""
     async with pool.acquire() as conn:
         if as_of:
             rows = await conn.fetch(
-                f"""SELECT {cols} {base}
-                      AND (d.effective_date IS NULL OR d.effective_date <= $3::date)
-                      AND (d.repealed_date IS NULL OR d.repealed_date > $3::date)
-                    ORDER BY score DESC LIMIT $2""",
+                _keyword_search_sql(cols, f"""{base}
+                    WHERE (d.effective_date IS NULL OR d.effective_date <= $3::date)
+                      AND (d.repealed_date IS NULL OR d.repealed_date > $3::date)"""),
                 query, top_k, _as_date(as_of))
         else:
             rows = await conn.fetch(
-                f"""SELECT {cols} {base} AND ($3 OR d.status = 'current')
-                    ORDER BY score DESC LIMIT $2""",
+                _keyword_search_sql(cols, f"{base} WHERE ($3 OR {_IN_FORCE_SQL})"),
                 query, top_k, include_superseded)
     return [dict(r) for r in rows]
 
@@ -236,9 +311,9 @@ async def public_doc_text(pool: asyncpg.Pool, doc_id: str, max_chunks: int = 6) 
 async def find_public_docs_by_title(pool: asyncpg.Pool, needle: str, limit: int = 3) -> list[dict[str, Any]]:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT doc_id, title, doc_type, citation, source_url, court, year, status
-               FROM public.public_documents
-               WHERE title ILIKE '%' || $1 || '%' AND status = 'current' LIMIT $2""",
+            f"""SELECT doc_id, title, doc_type, citation, source_url, court, year, status
+               FROM public.public_documents d
+               WHERE title ILIKE '%' || $1 || '%' AND {_IN_FORCE_SQL} LIMIT $2""",
             needle, limit,
         )
     return [dict(r) for r in rows]

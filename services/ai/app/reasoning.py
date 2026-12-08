@@ -14,7 +14,7 @@ from .config import Config
 from .graph import Graph, PublicGraphQuery, TenantScopedGraphQuery
 from .llm import CONFIDENTIALITY_PREAMBLE, LLMProvider
 from .logging_setup import log
-from .retrieval import RankedChunk, RetrievalOrchestrator
+from .retrieval import RankedChunk, RetrievalOrchestrator, _source_label
 
 
 @dataclass
@@ -85,7 +85,6 @@ class ReasoningEngine:
 
         # Hop 1 — tenant subgraph around the file (private partition only,
         # composed through TenantScopedGraphQuery).
-        touched_private_docs: list[str] = []
         if file_id:
             try:
                 q = (TenantScopedGraphQuery(tenant_id)
@@ -95,7 +94,10 @@ class ReasoningEngine:
                      .limit(50).build())
                 rows = await self.graph.read(q)
                 ids = [r["id"] for r in rows if r.get("id")]
-                touched_private_docs = ids
+                # The trace must not reveal documents this user may not see.
+                async with dbx.tenant_tx(self.pool, tenant_id) as conn:
+                    hidden = await dbx.hidden_archive_ids(conn, ids)
+                ids = [i for i in ids if i not in hidden]
                 steps.append(Step(
                     hop=1,
                     description=f"Traversed the firm's private graph around the file: "
@@ -153,7 +155,10 @@ class ReasoningEngine:
         # Cap the synthesis context: on CPU-only Ollama deployments a large
         # prompt + long generation blows past the gateway/proxy timeout. 8 chunks
         # keeps the doctrinal chain intact while staying inside the latency budget.
-        evidence = (chunks + extra)[:8]
+        # Reserve places for what the graph found; otherwise retrieval's hits
+        # fill all eight and the traversal never reaches the model.
+        extra = extra[:3]
+        evidence = chunks[:8 - len(extra)] + extra
         return steps, evidence
 
     async def _chunks_for_docs(self, doc_ids: list[str]) -> list[RankedChunk]:
@@ -175,7 +180,7 @@ class ReasoningEngine:
             out.append(RankedChunk(
                 chunk_id=r["chunk_id"], text=r["chunk_text"], score=0.5,
                 source_type="PUBLIC", source_id=r["doc_id"],
-                citation=r["citation"] or r["title"] or "", source_url=r["source_url"] or "",
+                citation=_source_label(r["citation"], r["title"]), source_url=r["source_url"] or "",
                 status=r["status"] or "current", court=r["court"] or "", year=int(r["year"] or 0),
                 metadata={"title": r["title"] or "", "via": "graph_traversal"},
             ))

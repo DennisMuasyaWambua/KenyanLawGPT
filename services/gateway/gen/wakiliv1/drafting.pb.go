@@ -88,6 +88,7 @@ type DraftRequest struct {
 	TemplateId    string                 `protobuf:"bytes,5,opt,name=template_id,json=templateId,proto3" json:"template_id,omitempty"`       // optional clause-library / template id
 	ContextQuery  string                 `protobuf:"bytes,6,opt,name=context_query,json=contextQuery,proto3" json:"context_query,omitempty"` // optional retrieval query to ground the draft in law
 	TraceId       string                 `protobuf:"bytes,7,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	OpposingParty string                 `protobuf:"bytes,8,opt,name=opposing_party,json=opposingParty,proto3" json:"opposing_party,omitempty"` // optional: the other side / recipient
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -171,12 +172,20 @@ func (x *DraftRequest) GetTraceId() string {
 	return ""
 }
 
+func (x *DraftRequest) GetOpposingParty() string {
+	if x != nil {
+		return x.OpposingParty
+	}
+	return ""
+}
+
 type DraftChunk struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Text          string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`                       // token-by-token draft text
 	IsFinal       bool                   `protobuf:"varint,2,opt,name=is_final,json=isFinal,proto3" json:"is_final,omitempty"` // true on the terminating chunk
 	Citations     []*Provenance          `protobuf:"bytes,3,rep,name=citations,proto3" json:"citations,omitempty"`             // populated on the final chunk
 	DraftId       string                 `protobuf:"bytes,4,opt,name=draft_id,json=draftId,proto3" json:"draft_id,omitempty"`  // populated on the final chunk
+	Warnings      []string               `protobuf:"bytes,5,rep,name=warnings,proto3" json:"warnings,omitempty"`               // final chunk: problems the user must know about
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -239,11 +248,18 @@ func (x *DraftChunk) GetDraftId() string {
 	return ""
 }
 
+func (x *DraftChunk) GetWarnings() []string {
+	if x != nil {
+		return x.Warnings
+	}
+	return nil
+}
+
 var File_wakili_v1_drafting_proto protoreflect.FileDescriptor
 
 const file_wakili_v1_drafting_proto_rawDesc = "" +
 	"\n" +
-	"\x18wakili/v1/drafting.proto\x12\twakili.v1\x1a\x16wakili/v1/common.proto\"\x92\x02\n" +
+	"\x18wakili/v1/drafting.proto\x12\twakili.v1\x1a\x16wakili/v1/common.proto\"\xb9\x02\n" +
 	"\fDraftRequest\x120\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x18.wakili.v1.TenantContextR\x06tenant\x122\n" +
 	"\bdoc_type\x18\x02 \x01(\x0e2\x17.wakili.v1.DraftDocTypeR\adocType\x12\"\n" +
@@ -252,13 +268,15 @@ const file_wakili_v1_drafting_proto_rawDesc = "" +
 	"\vtemplate_id\x18\x05 \x01(\tR\n" +
 	"templateId\x12#\n" +
 	"\rcontext_query\x18\x06 \x01(\tR\fcontextQuery\x12\x19\n" +
-	"\btrace_id\x18\a \x01(\tR\atraceId\"\x8b\x01\n" +
+	"\btrace_id\x18\a \x01(\tR\atraceId\x12%\n" +
+	"\x0eopposing_party\x18\b \x01(\tR\ropposingParty\"\xa7\x01\n" +
 	"\n" +
 	"DraftChunk\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12\x19\n" +
 	"\bis_final\x18\x02 \x01(\bR\aisFinal\x123\n" +
 	"\tcitations\x18\x03 \x03(\v2\x15.wakili.v1.ProvenanceR\tcitations\x12\x19\n" +
-	"\bdraft_id\x18\x04 \x01(\tR\adraftId*\xcb\x01\n" +
+	"\bdraft_id\x18\x04 \x01(\tR\adraftId\x12\x1a\n" +
+	"\bwarnings\x18\x05 \x03(\tR\bwarnings*\xcb\x01\n" +
 	"\fDraftDocType\x12\x1e\n" +
 	"\x1aDRAFT_DOC_TYPE_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17DRAFT_DOC_TYPE_PLEADING\x10\x01\x12\x1c\n" +

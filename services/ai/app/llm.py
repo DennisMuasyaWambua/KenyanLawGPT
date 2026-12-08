@@ -7,6 +7,8 @@ independent of any external service.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import re
 import time
 from typing import AsyncIterator, Optional, Protocol
@@ -39,6 +41,17 @@ CONFIDENTIALITY_PREAMBLE = (
     "public source, and clearly distinguish citations of public law from "
     "firm-internal documents. Content labeled PUBLIC is Kenyan public law."
 )
+
+
+# A caller that wants to know whether output hit the token limit puts a list
+# here; providers append to it.
+truncation_var: ContextVar[Optional[list]] = ContextVar("llm_truncation", default=None)
+
+
+def _note_truncated(reason: Optional[str]) -> None:
+    flags = truncation_var.get()
+    if flags is not None and reason in ("length", "max_tokens"):
+        flags.append(reason)
 
 
 class LLMProvider(Protocol):
@@ -82,6 +95,7 @@ class AnthropicProvider:
         ) as stream:
             async for text in stream.text_stream:
                 yield text
+            _note_truncated((await stream.get_final_message()).stop_reason)
 
 
 class OllamaProvider:
@@ -97,6 +111,9 @@ class OllamaProvider:
         self._model = cfg.ollama_model
         self._fast_model = cfg.ollama_fast_model
         self._keep_alive = cfg.ollama_keep_alive
+        # Ollama's own default window is small and silently drops the overflow
+        # of a long prompt. One value for every call, so the model isn't reloaded.
+        self._num_ctx = cfg.ollama_num_ctx
 
     async def complete(self, system: str, prompt: str, max_tokens: int = 2048, fast: bool = False) -> str:
         model = self._fast_model if fast else self._model
@@ -106,7 +123,7 @@ class OllamaProvider:
             "prompt": prompt,
             "stream": False,
             "keep_alive": self._keep_alive,
-            "options": {"num_predict": max_tokens},
+            "options": {"num_predict": max_tokens, "num_ctx": self._num_ctx},
         }
         async with self._httpx.AsyncClient(timeout=300) as client:
             resp = await client.post(f"{self._base}/api/generate", json=payload)
@@ -122,7 +139,7 @@ class OllamaProvider:
             "prompt": prompt,
             "stream": True,
             "keep_alive": self._keep_alive,
-            "options": {"num_predict": max_tokens},
+            "options": {"num_predict": max_tokens, "num_ctx": self._num_ctx},
         }
         # Reasoning models stream their <think>...</think> block first; suppress
         # it token-by-token (tags may split across chunks) so only the answer is
@@ -138,6 +155,7 @@ class OllamaProvider:
                         chunk = _json.loads(line)
                     except ValueError:
                         continue
+                    _note_truncated(chunk.get("done_reason"))
                     piece = chunk.get("response", "")
                     if not piece:
                         continue
@@ -327,7 +345,9 @@ class GMICloudProvider:
                         chunk = _json.loads(data)
                     except ValueError:
                         continue
-                    piece = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content") or ""
+                    choice = (chunk.get("choices") or [{}])[0]
+                    _note_truncated(choice.get("finish_reason"))
+                    piece = choice.get("delta", {}).get("content") or ""
                     if not piece:
                         continue
                     if gate == "passthrough":

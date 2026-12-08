@@ -25,6 +25,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Optional
 
+from . import db as dbx
 from .graph import Graph, PublicGraphQuery, TenantScopedGraphQuery
 from .logging_setup import log
 
@@ -98,6 +99,8 @@ class JudgeReasoner:
             .match_rel("m", ["RESULTED_IN"], "o", "Outcome", direction="any")
             .returns("m.id AS file_id", "o.result AS result")
             .limit(300).build())
+        restricted = await self._restricted_files(tenant_id, [r["file_id"] for r in rows])
+        rows = [r for r in rows if r["file_id"] not in restricted]
         total = len(rows)
         winning_ids = [r["file_id"] for r in rows if (r.get("result") or "") in _FAVORABLE]
 
@@ -117,6 +120,24 @@ class JudgeReasoner:
                 except Exception as exc:
                     log().warning("winning-authority read (%s) failed: %s", public_label, exc)
         return total, len(winning_ids), authorities.most_common(5)
+
+    async def _restricted_files(self, tenant_id: str, file_ids: list[str]) -> set[str]:
+        """Files with a filing this user may not see are left out of the summary:
+        its outcome and authorities would otherwise reveal what is in it."""
+        if not file_ids:
+            return set()
+        filings = await self.graph.read(
+            TenantScopedGraphQuery(tenant_id)
+            .match("m", "File")
+            .where_in("m", "id", file_ids)
+            .match_rel("m", ["FILED_IN"], "s", "Submission", direction="any")
+            .returns("m.id AS file_id", "s.id AS filing_id")
+            .limit(1000).build())
+        if not filings:
+            return set()
+        async with dbx.tenant_tx(self.pool, tenant_id) as conn:
+            hidden = await dbx.restricted_archive_ids(conn, [f["filing_id"] for f in filings])
+        return {f["file_id"] for f in filings if f["filing_id"] in hidden}
 
     async def build(self, tenant_id: str, judge_name: str) -> JudgePattern:
         total, favorable, authorities = await self.tenant_pattern(tenant_id, judge_name)

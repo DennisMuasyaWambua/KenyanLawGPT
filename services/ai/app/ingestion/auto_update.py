@@ -73,14 +73,7 @@ class AutoUpdateWatcher:
     async def _fetch(self, crawler, http: httpx.AsyncClient) -> list[LegalDocument]:
         if self.cfg.ingest_offline_samples:
             return list(crawler.samples())
-        docs: list[LegalDocument] = []
-        try:
-            async for doc in crawler.fetch(http):
-                docs.append(doc)
-        except Exception as exc:
-            log().warning("auto-update live fetch failed (%s); using samples", exc)
-            docs = list(crawler.samples())
-        return docs
+        return [doc async for doc in crawler.fetch(http)]
 
     async def run_once(self, http: Optional[httpx.AsyncClient] = None) -> dict:
         since = await dbx.get_watermark(self.pool, self.SOURCE)
@@ -95,7 +88,13 @@ class AutoUpdateWatcher:
                 crawler_cls = registry.get(name)
                 if crawler_cls is None:
                     continue
-                for doc in await self._fetch(crawler_cls(self.cfg), client):
+                try:
+                    docs = await self._fetch(crawler_cls(self.cfg), client)
+                except Exception as exc:
+                    summary["errors"].append(f"{name}: live fetch failed: {exc}")
+                    log().warning("auto-update live fetch failed for %s: %s", name, exc)
+                    continue
+                for doc in docs:
                     try:
                         change = classify_change(doc, await self._existing_hash(doc.doc_id))
                         if change == "unchanged":
@@ -111,8 +110,9 @@ class AutoUpdateWatcher:
         finally:
             if owns_http:
                 await client.aclose()
-        # Advance the watermark only after a completed pass.
-        await dbx.set_watermark(self.pool, self.SOURCE, run_started)
+        # Advance the watermark only after a pass with nothing left to retry.
+        if not summary["errors"]:
+            await dbx.set_watermark(self.pool, self.SOURCE, run_started)
         log().info("auto-update run: new=%d amended=%d repealed=%d unchanged=%d errors=%d",
                    len(summary["new"]), len(summary["amended"]), len(summary["repealed"]),
                    summary["unchanged"], len(summary["errors"]))

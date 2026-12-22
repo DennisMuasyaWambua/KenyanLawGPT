@@ -14,7 +14,8 @@ from .config import Config
 from .graph import Graph, PublicGraphQuery, TenantScopedGraphQuery
 from .llm import CONFIDENTIALITY_PREAMBLE, LLMProvider
 from .logging_setup import log
-from .retrieval import RankedChunk, RetrievalOrchestrator, _source_label
+from .retrieval import (GENERAL_KNOWLEDGE_RULES, RankedChunk, RetrievalOrchestrator,
+                        _source_label, source_notice)
 
 
 @dataclass
@@ -43,18 +44,26 @@ class ReasoningEngine:
         include_superseded: bool = False,
     ) -> tuple[list[Step], list[RankedChunk], str]:
         steps, evidence = await self.gather(tenant_id, query, max_hops, file_id, include_superseded)
-        system, prompt = self._synthesis_prompt(query, steps, evidence)
+        general = self.cfg.research_general_knowledge
+        system, prompt = self._synthesis_prompt(query, steps, evidence, general)
         # 1024 is enough for a cited reasoning answer; larger budgets time out on
         # CPU-only local models (see the evidence cap in gather()).
         answer = await self.llm.complete(system=system, prompt=prompt, max_tokens=1024)
+        if general:
+            answer += source_notice(answer, len(evidence))
         return steps, evidence, answer
 
     async def synthesis_stream(self, query: str, steps: list[Step],
                                evidence: list[RankedChunk]) -> AsyncIterator[str]:
         """The reasoning answer as a token stream (see ``reason``)."""
-        system, prompt = self._synthesis_prompt(query, steps, evidence)
+        general = self.cfg.research_general_knowledge
+        system, prompt = self._synthesis_prompt(query, steps, evidence, general)
+        answer = ""
         async for piece in self.llm.stream(system=system, prompt=prompt, max_tokens=1024):
+            answer += piece
             yield piece
+        if general:
+            yield source_notice(answer, len(evidence))
 
     async def gather(
         self,
@@ -187,7 +196,8 @@ class ReasoningEngine:
         return out
 
     @staticmethod
-    def _synthesis_prompt(query: str, steps: list[Step], evidence: list[RankedChunk]) -> tuple[str, str]:
+    def _synthesis_prompt(query: str, steps: list[Step], evidence: list[RankedChunk],
+                          general_knowledge: bool = False) -> tuple[str, str]:
         trace_lines = [f"hop {s.hop}: {s.description}" for s in steps]
         ctx_lines = [
             f"[{i}] ({c.source_type}, status={c.status}) {c.citation or c.source_id}\n{c.text}"
@@ -201,6 +211,7 @@ class ReasoningEngine:
             "Reason step by step across these authorities. Make the chain of authority "
             "explicit (what cites, interprets, amends or overturns what). Flag any "
             "authority that is no longer good law. Cite sources as [n]."
+            + (" " + GENERAL_KNOWLEDGE_RULES if general_knowledge else "")
         )
         system = (
             "You are a Kenyan law firm's reasoning engine for Kenyan law. Be precise about "

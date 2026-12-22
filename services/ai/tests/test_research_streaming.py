@@ -101,14 +101,26 @@ async def test_status_lookups_run_concurrently(slow_db):
 async def test_answer_stream_yields_model_tokens():
     r = _orchestrator(_LLM(tokens=("A", "B", "C")))
     chunk = RankedChunk(chunk_id="c", text="t", score=1, source_type="PUBLIC", source_id="d")
-    assert [p async for p in r.answer_stream("t", "q", [chunk], "statute_lookup")] == ["A", "B", "C"]
+    out = [p async for p in r.answer_stream("t", "q", [chunk], "statute_lookup")]
+    assert out[:3] == ["A", "B", "C"]
+    assert len(out) == 4 and "cites none of the sources" in out[3]
 
 
 @pytest.mark.asyncio
-async def test_answer_stream_without_sources_explains_instead_of_calling_the_model():
+async def test_sources_only_mode_explains_instead_of_calling_the_model():
     llm = _LLM()
-    out = [p async for p in _orchestrator(llm).answer_stream("t", "q", [], "statute_lookup")]
+    r = _orchestrator(llm)
+    r.cfg.research_general_knowledge = False
+    out = [p async for p in r.answer_stream("t", "q", [], "statute_lookup")]
     assert len(out) == 1 and "No relevant sources" in out[0] and llm.prompts == []
+
+
+@pytest.mark.asyncio
+async def test_question_with_no_sources_is_still_answered_with_a_warning():
+    llm = _LLM(tokens=("An arrested person may remain silent.",))
+    out = "".join([p async for p in _orchestrator(llm).answer_stream("t", "arrest rights", [], "statute_lookup")])
+    assert out.startswith("An arrested person may remain silent.")
+    assert "cites none of the sources" in out and len(llm.prompts) == 1
 
 
 @pytest.mark.asyncio
@@ -119,7 +131,8 @@ async def test_reasoning_gathers_then_streams_and_reason_still_answers(slow_db):
     engine = ReasoningEngine(pool=None, graph=graph, retriever=retriever, llm=llm, cfg=Config())
     steps, evidence = await engine.gather("00000000-0000-0000-0000-000000000001", "section 3 of the act")
     assert steps[0].hop == 0 and evidence and evidence[0].source_id == "d1"
-    assert [p async for p in engine.synthesis_stream("q", steps, evidence)] == ["Chain ", "[1]."]
+    out = [p async for p in engine.synthesis_stream("q", steps, evidence)]
+    assert out[:2] == ["Chain ", "[1]."] and "Only points marked [n]" in out[2]
     assert "--- CONTEXT ---" in llm.prompts[-1]
     _, _, answer = await engine.reason("00000000-0000-0000-0000-000000000001", "section 3 of the act")
-    assert answer == "Chain [1]."
+    assert answer.startswith("Chain [1].") and "Verify it before relying on it." in answer

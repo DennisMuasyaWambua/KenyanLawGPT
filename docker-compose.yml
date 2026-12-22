@@ -147,9 +147,9 @@ services:
       # GMI Cloud hosted models (DeepSeek-R1 distill vs Qwen3-235B evaluation).
       GMI_CLOUD_BASE_URL: ${GMI_CLOUD_BASE_URL:-https://api.gmi-serving.com/v1}
       GMI_CLOUD_API_KEY: ${GMI_CLOUD_API_KEY:-}
-      GMI_CLOUD_MODEL: ${GMI_CLOUD_MODEL:-Qwen/Qwen3-235B-A22B-Instruct-2507-FP8}
+      GMI_CLOUD_MODEL: ${GMI_CLOUD_MODEL:-Qwen/Qwen3.5-122B-A10B}
       GMI_CLOUD_DEEPSEEK_MODEL: ${GMI_CLOUD_DEEPSEEK_MODEL:-deepseek-ai/DeepSeek-R1-Distill-Llama-70B}
-      GMI_CLOUD_QWEN_MODEL: ${GMI_CLOUD_QWEN_MODEL:-Qwen/Qwen3-235B-A22B-Instruct-2507-FP8}
+      GMI_CLOUD_QWEN_MODEL: ${GMI_CLOUD_QWEN_MODEL:-Qwen/Qwen3.5-122B-A10B}
       GMI_SYNTHETIC_ONLY: ${GMI_SYNTHETIC_ONLY:-true}
       GMI_SYNTHETIC_DATA_OK: ${GMI_SYNTHETIC_DATA_OK:-false}
       # Multilingual speech-to-text. auto|whisper|openai|mock; cloud never auto.
@@ -165,6 +165,11 @@ services:
       TRANSCRIBE_HOTWORDS: ${TRANSCRIBE_HOTWORDS:-}
       TRANSCRIBE_BASE_URL: ${TRANSCRIBE_BASE_URL:-https://api.openai.com/v1}
       TRANSCRIBE_API_KEY: ${TRANSCRIBE_API_KEY:-}
+      # Msingi AI hosted speech (TRANSCRIBE_PROVIDER=msingi, and the TTS client). Opt-in:
+      # audio leaves the server. Leave the key empty to keep everything on-box.
+      MSINGI_BASE_URL: ${MSINGI_BASE_URL:-https://api.msingiai.com}
+      MSINGI_API_KEY: ${MSINGI_API_KEY:-}
+      MSINGI_FALLBACK_LOCAL: ${MSINGI_FALLBACK_LOCAL:-true}
       TRANSCRIBE_OPENAI_MODEL: ${TRANSCRIBE_OPENAI_MODEL:-whisper-1}
       # On-box speaker labels for meeting transcripts (models baked into the image).
       DIARIZATION_ENABLED: ${DIARIZATION_ENABLED:-true}
@@ -191,6 +196,7 @@ services:
       OLLAMA_FAST_MODEL: ${OLLAMA_FAST_MODEL:-llama3.2:1b}
       OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
+      RESEARCH_GENERAL_KNOWLEDGE: ${RESEARCH_GENERAL_KNOWLEDGE:-true}
       ENABLE_FIRM_INGESTION: ${ENABLE_FIRM_INGESTION:-false}
       ENABLE_JUDGE_REASONING: ${ENABLE_JUDGE_REASONING:-false}
       ENABLE_AUTO_UPDATE: ${ENABLE_AUTO_UPDATE:-false}

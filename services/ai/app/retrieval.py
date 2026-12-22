@@ -39,6 +39,35 @@ def _source_label(citation: Optional[str], title: Optional[str]) -> str:
     return title or citation or ""
 
 
+# Replaces "say what is missing" when general knowledge is allowed.
+GENERAL_KNOWLEDGE_RULES = (
+    "Answer the question fully, whatever area of law it concerns. Use the CONTEXT only "
+    "where it is relevant to the question, and do not describe or discuss the rest. Where "
+    "the CONTEXT does not cover the question, answer from your own knowledge of Kenyan law "
+    "under the heading 'General knowledge (not from your sources)'. Put no [n] markers "
+    "there, because [n] refers only to the CONTEXT. Name an Article, section or case only "
+    "if you are confident of it, never invent a citation or quotation, and say if you are "
+    "unsure or the law may have changed."
+)
+
+_CITATION = re.compile(r"\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]")
+
+
+def source_notice(answer: str, source_count: int) -> str:
+    """The warning appended to an answer that may rest on general knowledge. The
+    app writes it, so it is there whether or not the model labelled its answer."""
+    cited = any(1 <= int(n) <= source_count
+                for group in _CITATION.findall(answer) for n in group.split(","))
+    if cited:
+        lead = ("Only points marked [n] come from the sources listed. Everything else is the "
+                "AI model's general knowledge")
+    else:
+        lead = ("This answer cites none of the sources listed. It is the AI model's general "
+                "knowledge")
+    return (f"\n\n---\n{lead}, which has not been checked against any legal text and may be "
+            "wrong or out of date. Verify it before relying on it.")
+
+
 @dataclass
 class RankedChunk:
     chunk_id: str
@@ -232,13 +261,13 @@ class RetrievalOrchestrator:
     # -- 4. answer synthesis ---------------------------------------------------
     @staticmethod
     def build_answer_prompt(query: str, chunks: list[RankedChunk], intent: str,
-                            judge_context: str = "") -> tuple[str, str]:
+                            judge_context: str = "",
+                            general_knowledge: bool = False) -> tuple[str, str]:
         """Assemble the (system, prompt) pair for cited answer synthesis.
 
         Factored out of ``answer()`` so the exact production prompt can be
         reused verbatim by out-of-band tooling (e.g. the model A/B script)
-        without going through ``answer()``'s single bound provider. The prompt
-        text is unchanged from the inline version."""
+        without going through ``answer()``'s single bound provider."""
         ctx_lines = []
         for i, c in enumerate(chunks, 1):
             label = c.source_type
@@ -258,16 +287,19 @@ class RetrievalOrchestrator:
             "matching the context numbering. If a source is marked superseded/overturned/"
             "repealed, say so explicitly rather than presenting it as current law. A source "
             "marked amended is still in force but its text may have changed, and one marked "
-            "distinguished is still law on its own facts: mention either. If the context is "
-            "insufficient, say what is missing."
+            "distinguished is still law on its own facts: mention either. "
+            + (GENERAL_KNOWLEDGE_RULES if general_knowledge
+               else "If the context is insufficient, say what is missing.")
         )
         system = (
             "You are a legal research assistant for a Kenyan law firm. "
             "You are not a substitute for an advocate's own judgment. "
-            "Sharply distinguish what the LAW says (from the CONTEXT sources) from "
-            "the FIRM-INTERNAL HISTORICAL PATTERN, if present: the latter is this "
-            "firm's own prior experience before a judge, not settled law and not a "
-            "prediction — never present it as authority. " + CONFIDENTIALITY_PREAMBLE
+            # Mentioned only when there is one, or the model writes an empty section.
+            + ("Sharply distinguish what the LAW says (from the CONTEXT sources) from "
+               "the FIRM-INTERNAL HISTORICAL PATTERN: the latter is this firm's own prior "
+               "experience before a judge, not settled law and not a prediction — never "
+               "present it as authority. " if judge_context else "")
+            + CONFIDENTIALITY_PREAMBLE
         )
         return system, prompt
 
@@ -277,22 +309,29 @@ class RetrievalOrchestrator:
 
     async def answer(self, query: str, chunks: list[RankedChunk], intent: str,
                      judge_context: str = "") -> str:
-        if not chunks and not judge_context:
+        general = self.cfg.research_general_knowledge
+        if not chunks and not judge_context and not general:
             return self._NO_SOURCES
-        system, prompt = self.build_answer_prompt(query, chunks, intent, judge_context)
-        return await self.llm.complete(system=system, prompt=prompt, max_tokens=2048)
+        system, prompt = self.build_answer_prompt(query, chunks, intent, judge_context, general)
+        answer = await self.llm.complete(system=system, prompt=prompt, max_tokens=2048)
+        return answer + source_notice(answer, len(chunks)) if general else answer
 
     async def answer_stream(self, tenant_id: str, query: str, chunks: list[RankedChunk],
                             intent: str) -> AsyncIterator[str]:
         """``answer_with_judge`` as a token stream, so the advocate starts reading
         while the model is still writing."""
         judge_context = await self._judge_context(tenant_id, query)
-        if not chunks and not judge_context:
+        general = self.cfg.research_general_knowledge
+        if not chunks and not judge_context and not general:
             yield self._NO_SOURCES
             return
-        system, prompt = self.build_answer_prompt(query, chunks, intent, judge_context)
+        system, prompt = self.build_answer_prompt(query, chunks, intent, judge_context, general)
+        answer = ""
         async for piece in self.llm.stream(system=system, prompt=prompt, max_tokens=2048):
+            answer += piece
             yield piece
+        if general:
+            yield source_notice(answer, len(chunks))
 
     async def _judge_context(self, tenant_id: str, query: str,
                              judge_name: Optional[str] = None) -> str:

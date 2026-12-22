@@ -1,9 +1,12 @@
 """GMICloudProvider: model selection, conditional <think> stripping,
 per-request usage capture, and the non-prod synthetic-data gate."""
+import json
 import types
 
+import httpx
 import pytest
 
+from app import llm
 from app.config import Config
 from app.llm import GMICloudProvider
 
@@ -205,3 +208,42 @@ async def test_model_rejecting_thinking_flag_is_retried_without_it():
     p._httpx = types.SimpleNamespace(AsyncClient=lambda *a, **k: _Client(None, {}))
     assert await p.complete(system="s", prompt="q") == "ok"
     assert len(sent) == 2 and "chat_template_kwargs" not in sent[1]
+
+
+def _transport_httpx(handler):
+    return types.SimpleNamespace(
+        AsyncClient=lambda *a, **k: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.asyncio
+async def test_stream_is_retried_without_a_rejected_thinking_flag():
+    sent = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        if "chat_template_kwargs" in body:
+            return httpx.Response(400, json={"error": "unknown field"})
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+
+    p = GMICloudProvider(_cfg(), model="Some/Instruct-Model")
+    p._httpx = _transport_httpx(handler)
+    assert [t async for t in p.stream(system="s", prompt="q")] == ["ok"]
+    assert len(sent) == 2 and "chat_template_kwargs" not in sent[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_refusal_reason_is_logged(monkeypatch, streaming):
+    logged = []
+    monkeypatch.setattr(llm, "log", lambda: types.SimpleNamespace(
+        error=lambda msg, *args: logged.append(msg % args), warning=lambda *a: None))
+    p = GMICloudProvider(_cfg(), model="Some/Instruct-Model")
+    p._httpx = _transport_httpx(lambda request: httpx.Response(400, json={"error": "model not found"}))
+    with pytest.raises(httpx.HTTPStatusError):
+        if streaming:
+            async for _ in p.stream(system="s", prompt="q"):
+                pass
+        else:
+            await p.complete(system="s", prompt="q")
+    assert "model not found" in logged[0]

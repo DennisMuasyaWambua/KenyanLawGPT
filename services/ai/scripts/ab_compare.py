@@ -71,7 +71,7 @@ async def run(tenant: str, query: str, top_k: int) -> None:
 
         variants = [
             ("DeepSeek-R1-Distill (CoT, free)", cfg.gmi_cloud_deepseek_model),
-            ("Qwen3-235B-A22B-Instruct (paid)", cfg.gmi_cloud_qwen_model),
+            ("Qwen3.5-122B-A10B (paid)", cfg.gmi_cloud_qwen_model),
         ]
         for label, model in variants:
             provider = GMICloudProvider(cfg, model=model)

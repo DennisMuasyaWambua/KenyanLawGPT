@@ -239,6 +239,14 @@ class GMICloudProvider:
             return True
         return False
 
+    def _check(self, resp) -> None:
+        """``raise_for_status`` that first logs why GMI refused: the status line
+        alone does not say whether it was the model, the account or the request."""
+        if resp.status_code >= 400:
+            log().error("gmi_cloud HTTP %s model=%s: %s", resp.status_code, self._model,
+                        str(getattr(resp, "text", ""))[:300])
+        resp.raise_for_status()
+
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
 
@@ -282,7 +290,7 @@ class GMICloudProvider:
             resp = await client.post(f"{self._base}/chat/completions", json=build(), headers=self._headers())
             if self._thinking_rejected(resp):
                 resp = await client.post(f"{self._base}/chat/completions", json=build(), headers=self._headers())
-            resp.raise_for_status()
+            self._check(resp)
             data = resp.json()
         self._log_usage(data.get("usage") or {}, (time.perf_counter() - started) * 1000)
         msg = (data.get("choices") or [{}])[0].get("message") or {}
@@ -316,24 +324,35 @@ class GMICloudProvider:
         import json as _json
 
         self._guard_synthetic()
-        payload = self._with_thinking_control({
-            "model": self._model,
-            "max_tokens": self._answer_budget(max_tokens, fast=False),
-            "stream": True,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt},
-            ],
-        })
+
+        def build() -> dict:
+            return self._with_thinking_control({
+                "model": self._model,
+                "max_tokens": self._answer_budget(max_tokens, fast=False),
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+            })
         # For reasoning models, suppress the leading <think>...</think> block
         # token-by-token (tags may split across chunks) exactly like Ollama; for
         # instruct models pass every delta straight through.
         buf, gate = "", ("deciding" if self._reasoning else "passthrough")
         async with self._httpx.AsyncClient(timeout=None) as client:
-            async with client.stream(
-                "POST", f"{self._base}/chat/completions", json=payload, headers=self._headers()
-            ) as resp:
-                resp.raise_for_status()
+            async def send():
+                request = client.build_request(
+                    "POST", f"{self._base}/chat/completions", json=build(), headers=self._headers())
+                return await client.send(request, stream=True)
+
+            resp = await send()
+            try:
+                if self._thinking_rejected(resp):
+                    await resp.aclose()
+                    resp = await send()
+                if resp.status_code >= 400:
+                    await resp.aread()  # the body holds the reason
+                self._check(resp)
                 async for line in resp.aiter_lines():
                     line = line.strip()
                     if not line or not line.startswith("data:"):
@@ -368,6 +387,8 @@ class GMICloudProvider:
                             gate, buf = "passthrough", ""
                             if rest:
                                 yield rest
+            finally:
+                await resp.aclose()
         if gate == "deciding" and buf:  # short response, never decided — emit it
             yield buf
 

@@ -5,7 +5,7 @@ follows the same swappable-provider pattern as ``make_llm``/``make_embedder``
 with one hard rule: the cloud provider is **never** selected automatically.
 ``auto`` prefers a locally-run Whisper (no audio leaves the box) and otherwise
 falls back to the deterministic offline mock. Sending audio to an external ASR
-requires an explicit ``TRANSCRIBE_PROVIDER=openai`` opt-in.
+requires an explicit ``TRANSCRIBE_PROVIDER=openai`` (or ``msingi``) opt-in.
 
 Whisper auto-detects the spoken language, which covers the multilingual case
 (English, Swahili, Sheng-inflected mixes, etc.) without per-call configuration.
@@ -67,7 +67,7 @@ class MockTranscriptionProvider:
                          hotwords: str = "") -> TranscriptResult:
         return TranscriptResult(
             text=(f"[offline mock transcript for {filename} — configure a transcription "
-                  f"provider (TRANSCRIBE_PROVIDER=whisper|openai) for real speech-to-text; "
+                  f"provider (TRANSCRIBE_PROVIDER=whisper|openai|msingi) for real speech-to-text; "
                   f"received {len(audio)} bytes of audio]"),
             language="und", provider="mock",
         )
@@ -580,6 +580,175 @@ class OpenAITranscriptionProvider:
                                 provider="openai")
 
 
+_SAMPLE_RATE = 16000
+_TURN_MERGE_GAP_S = 1.5   # same speaker, pause shorter than this: one utterance
+_CLIP_PAD_S = 0.2
+
+
+def _wav_bytes(samples) -> bytes:
+    """16 kHz mono float samples -> 16-bit PCM WAV (what Msingi's endpoint takes)."""
+    import io
+    import wave
+
+    import numpy as np
+
+    pcm = (np.clip(np.asarray(samples, dtype="float32"), -1.0, 1.0) * 32767).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(_SAMPLE_RATE)
+        w.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def _split_bounds(samples, max_s: float) -> list[tuple[float, float]]:
+    """Cut long audio into pieces of at most ``max_s`` seconds, each cut at the
+    quietest 100 ms frame in the last 10 s before the limit so words aren't split."""
+    import numpy as np
+
+    total = len(samples) / _SAMPLE_RATE
+    bounds, start = [], 0.0
+    while total - start > max_s:
+        lo = int((start + max_s - 10.0) * _SAMPLE_RATE)
+        hi = int((start + max_s) * _SAMPLE_RATE)
+        frame = _SAMPLE_RATE // 10
+        n = max(1, (hi - lo) // frame)
+        energy = [float(np.sqrt(np.mean(np.square(samples[lo + i * frame: lo + (i + 1) * frame])) + 1e-12))
+                  for i in range(n)]
+        cut = (lo + int(np.argmin(energy)) * frame) / _SAMPLE_RATE
+        bounds.append((start, cut))
+        start = cut
+    bounds.append((start, total))
+    return bounds
+
+
+def _clips_from_turns(turns, total: float, max_s: float) -> list[tuple[float, float, int]]:
+    """Diarizer turns -> (start, end, raw speaker) clips to transcribe. Same-speaker
+    turns separated by a short pause are merged: Msingi reads whole utterances far
+    better than 1-2 s fragments, which were measured to garble words."""
+    merged: list[list] = []
+    for t in sorted(turns, key=lambda t: t.start):
+        if merged and merged[-1][2] == t.speaker and t.start - merged[-1][1] <= _TURN_MERGE_GAP_S:
+            merged[-1][1] = max(merged[-1][1], t.end)
+        else:
+            merged.append([t.start, t.end, t.speaker])
+    clips: list[tuple[float, float, int]] = []
+    for start, end, spk in merged:
+        start, end = max(0.0, start - _CLIP_PAD_S), min(total, end + _CLIP_PAD_S)
+        while end - start > max_s:
+            clips.append((start, start + max_s, spk))
+            start += max_s
+        if end - start > 0.2:
+            clips.append((start, end, spk))
+    return clips
+
+
+class MsingiTranscriptionProvider:
+    """Msingi AI hosted speech-to-text (POST /v1/audio/transcriptions), which
+    handles Swahili/English code-switching. Opt-in only (TRANSCRIBE_PROVIDER=msingi):
+    audio is sent to Msingi's servers, so it is never auto-selected.
+
+    Msingi returns plain text only (no timestamps or speakers, max 10 min per
+    request), so speaker labels come from the on-box diarizer: each speaker turn is
+    cut out and transcribed separately. Hotwords are not supported by the API."""
+
+    def __init__(self, cfg: Config) -> None:
+        import httpx
+
+        if not cfg.msingi_api_key:
+            raise RuntimeError("TRANSCRIBE_PROVIDER=msingi needs MSINGI_API_KEY to be set")
+        self._httpx = httpx
+        self._cfg = cfg
+        self._url = cfg.msingi_base_url.rstrip("/") + "/v1/audio/transcriptions"
+        self._transport = None  # tests inject an httpx.MockTransport
+        self._diarizer = None
+        self._diarizer_built = False
+
+    def _get_diarizer(self):
+        if not self._diarizer_built:
+            from .diarization import make_diarizer
+
+            self._diarizer = make_diarizer(self._cfg)
+            self._diarizer_built = True
+        return self._diarizer
+
+    @staticmethod
+    def _decode(audio: bytes, filename: str):
+        from faster_whisper.audio import decode_audio
+
+        suffix = os.path.splitext(filename)[1] or ".audio"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+            tmp.write(audio)
+            tmp.flush()
+            return decode_audio(tmp.name, sampling_rate=_SAMPLE_RATE)
+
+    async def _post(self, client, wav: bytes) -> str:
+        headers = {"Authorization": f"Bearer {self._cfg.msingi_api_key}"}
+        for attempt in range(4):
+            resp = await client.post(self._url, headers=headers,
+                                     files={"file": ("clip.wav", wav, "audio/wav")})
+            if resp.status_code in (429, 502, 503) and attempt < 3:
+                await asyncio.sleep(2 ** attempt)
+                continue
+            if resp.status_code == 402:
+                raise RuntimeError("Msingi balance is exhausted: top up the workspace to transcribe")
+            if resp.status_code in (401, 403):
+                raise RuntimeError("Msingi rejected the API key (needs a tts_stt or stt_only preset)")
+            resp.raise_for_status()
+            body = resp.json()
+            return (body.get("text") or "").strip() if body.get("speech_detected", True) else ""
+        return ""
+
+    async def transcribe(self, audio: bytes, filename: str, mime_type: str = "", *,
+                         diarize: bool = False, num_speakers: int = 0,
+                         hotwords: str = "") -> TranscriptResult:
+        samples = await asyncio.to_thread(self._decode, audio, filename)
+        if len(samples) == 0:
+            return TranscriptResult(text="", provider="msingi")
+        total = len(samples) / _SAMPLE_RATE
+        max_s = max(20.0, self._cfg.msingi_max_clip_seconds)
+
+        clips: list[tuple[float, float, int]] = []
+        if diarize and num_speakers != 1:
+            diarizer = await asyncio.to_thread(self._get_diarizer)
+            if diarizer is not None:
+                try:
+                    turns = await asyncio.to_thread(diarizer.diarize, samples, num_speakers)
+                    clips = _clips_from_turns(turns, total, max_s)
+                except Exception as exc:  # noqa: BLE001 — keep the transcript, lose the labels
+                    log().warning("speaker diarization failed (%s); transcript kept without speakers", exc)
+        speakers_known = bool(clips)
+        if not clips:
+            clips = [(a, b, 0) for a, b in _split_bounds(samples, max_s)]
+
+        sem = asyncio.Semaphore(max(1, self._cfg.msingi_concurrency))
+        timeout = self._httpx.Timeout(180.0)
+        async with self._httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
+            async def one(a: float, b: float) -> str:
+                wav = _wav_bytes(samples[int(a * _SAMPLE_RATE): int(b * _SAMPLE_RATE)])
+                async with sem:
+                    return await self._post(client, wav)
+
+            texts = await asyncio.gather(*(one(a, b) for a, b, _ in clips))
+
+        if not speakers_known:
+            return TranscriptResult(text=" ".join(t for t in texts if t), provider="msingi")
+        order: dict[int, int] = {}
+        segments: list[dict] = []
+        for (a, b, spk), text in zip(clips, texts):
+            if not text:
+                continue
+            label = order.setdefault(spk, len(order) + 1)
+            if segments and segments[-1]["speaker"] == label:
+                segments[-1]["text"] += " " + text
+                segments[-1]["end"] = round(b, 2)
+            else:
+                segments.append({"speaker": label, "start": round(a, 2), "end": round(b, 2), "text": text})
+        return TranscriptResult(text=" ".join(u["text"] for u in segments), provider="msingi",
+                                segments=segments)
+
+
 def _faster_whisper_available() -> bool:
     try:
         import faster_whisper  # noqa: F401
@@ -587,6 +756,40 @@ def _faster_whisper_available() -> bool:
         return True
     except Exception:
         return False
+
+
+class FallbackTranscriber:
+    """Msingi first, local Whisper if Msingi fails (no credit, outage, bad key).
+
+    The fallback runs on this server, so a Msingi failure never sends audio anywhere
+    new; the recording is transcribed on-box instead of failing. Built lazily, so
+    the Whisper model only loads if it is needed."""
+
+    def __init__(self, primary: TranscriptionProvider, cfg: Config) -> None:
+        self._primary = primary
+        self._cfg = cfg
+        self._fallback: TranscriptionProvider | None = None
+        self._lock = threading.Lock()
+
+    def _local(self) -> TranscriptionProvider | None:
+        with self._lock:
+            if self._fallback is None and _faster_whisper_available():
+                self._fallback = FasterWhisperProvider(self._cfg)
+            return self._fallback
+
+    async def transcribe(self, audio: bytes, filename: str, mime_type: str = "", *,
+                         diarize: bool = False, num_speakers: int = 0,
+                         hotwords: str = "") -> TranscriptResult:
+        try:
+            return await self._primary.transcribe(
+                audio, filename, mime_type, diarize=diarize, num_speakers=num_speakers, hotwords=hotwords)
+        except Exception as exc:  # noqa: BLE001 — any Msingi failure falls back
+            local = await asyncio.to_thread(self._local)
+            if local is None:
+                raise
+            log().warning("Msingi transcription failed (%s); transcribing on this server instead", exc)
+            return await local.transcribe(
+                audio, filename, mime_type, diarize=diarize, num_speakers=num_speakers, hotwords=hotwords)
 
 
 def make_transcriber(cfg: Config) -> TranscriptionProvider:
@@ -597,6 +800,11 @@ def make_transcriber(cfg: Config) -> TranscriptionProvider:
         return FasterWhisperProvider(cfg)
     if provider == "openai":
         return OpenAITranscriptionProvider(cfg)
+    if provider == "msingi":
+        # Msingi is the primary for Swahili/English code-switching; local Whisper
+        # (if installed and MSINGI_FALLBACK_LOCAL is on) catches a Msingi failure.
+        primary = MsingiTranscriptionProvider(cfg)
+        return FallbackTranscriber(primary, cfg) if cfg.msingi_fallback_local else primary
     # auto: local Whisper if installed, else offline mock. Cloud is never auto.
     if _faster_whisper_available():
         log().info("auto transcription: local faster-whisper (model %s)", cfg.whisper_model)

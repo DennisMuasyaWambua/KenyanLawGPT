@@ -115,7 +115,7 @@ class Config:
     # Speech-to-text (multilingual) for client-conversation recordings. Audio is
     # privileged/KDPA-sensitive, so "auto" only ever picks a LOCAL Whisper or the
     # offline mock — the cloud provider must be selected explicitly.
-    # auto|whisper|openai|mock.
+    # auto|whisper|openai|msingi|mock.
     transcribe_provider: str = field(default_factory=lambda: _env("TRANSCRIBE_PROVIDER", "auto"))
     # 'small' balances Swahili/English code-switching against CPU cost (was 'base').
     # large-v3-turbo: on Kenyan Swahili (FLEURS sw_ke) WER 36% vs 60% medium and
@@ -146,6 +146,17 @@ class Config:
     transcribe_base_url: str = field(default_factory=lambda: _env("TRANSCRIBE_BASE_URL", "https://api.openai.com/v1"))
     transcribe_api_key: str = field(default_factory=lambda: _env("TRANSCRIBE_API_KEY"))
     transcribe_openai_model: str = field(default_factory=lambda: _env("TRANSCRIBE_OPENAI_MODEL", "whisper-1"))
+    # Msingi AI hosted speech (TRANSCRIBE_PROVIDER=msingi for speech-to-text; the TTS
+    # client in app/speech.py). Opt-in only: audio/text leave the box. The key is
+    # a server secret (create it in the Msingi dashboard with a tts_stt preset).
+    msingi_base_url: str = field(default_factory=lambda: _env("MSINGI_BASE_URL", "https://api.msingiai.com"))
+    msingi_api_key: str = field(default_factory=lambda: _env("MSINGI_API_KEY"))
+    # Msingi accepts up to 10 minutes of audio per request; stay under it.
+    msingi_max_clip_seconds: float = field(default_factory=lambda: float(_env("MSINGI_MAX_CLIP_SECONDS", "540")))
+    # If Msingi fails (no credit, outage), transcribe on this server with local Whisper
+    # instead of failing the recording. Never sends audio anywhere new.
+    msingi_fallback_local: bool = field(default_factory=lambda: _env_bool("MSINGI_FALLBACK_LOCAL", True))
+    msingi_concurrency: int = field(default_factory=lambda: int(_env("MSINGI_CONCURRENCY", "4")))
     # Meeting-recording processor: how often to scan tenants for pending audio.
     recordings_poll_seconds: int = field(default_factory=lambda: int(_env("RECORDINGS_POLL_SECONDS", "5")))
     # Load Whisper at startup instead of on the first recording.
@@ -193,6 +204,11 @@ class Config:
     # After the primary LLM fails, route straight to the fallback for this long
     # instead of paying the primary's timeout on every request.
     llm_primary_cooldown_seconds: int = field(default_factory=lambda: int(_env("LLM_PRIMARY_COOLDOWN_SECONDS", "300")))
+
+    # Research answers questions the loaded sources do not cover from the
+    # model's own knowledge, with a warning. False => sources only.
+    research_general_knowledge: bool = field(
+        default_factory=lambda: _env_bool("RESEARCH_GENERAL_KNOWLEDGE", True))
 
     # Context window for Ollama, in tokens (prompt and answer together).
     ollama_num_ctx: int = field(default_factory=lambda: _env_int("OLLAMA_NUM_CTX", 8192))

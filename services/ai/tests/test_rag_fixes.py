@@ -8,7 +8,7 @@ from app.chunking import chunk_text
 from app.config import Config
 from app.drafting import TEMPLATES, fill_template, unknown_references
 from app.llm import OllamaProvider, _note_truncated, truncation_var
-from app.retrieval import _source_label
+from app.retrieval import RankedChunk, RetrievalOrchestrator, _source_label, source_notice
 from app.server import config_warnings
 
 
@@ -139,3 +139,20 @@ def test_case_sources_are_named_not_just_numbered_by_year():
     assert _source_label("[2013] eKLR", "Anuro v TSC [2013] eKLR") == "Anuro v TSC [2013] eKLR"
     assert _source_label("Employment Act, No. 11 of 2007", "x") == "Employment Act, No. 11 of 2007"
     assert _source_label("", "Title") == "Title"
+
+
+def test_notice_says_whether_any_listed_source_was_cited():
+    assert "Only points marked [n]" in source_notice("The Act says so [2].", 3)
+    assert "cites none" in source_notice("From memory.", 3)
+    # A report year or a number beyond the list is not a citation of a source.
+    assert "cites none" in source_notice("Anuro [2013] eKLR [9].", 3)
+
+
+def test_prompt_allows_general_knowledge_only_when_enabled():
+    chunk = RankedChunk(chunk_id="c", text="t", score=1, source_type="PUBLIC", source_id="d")
+    build = RetrievalOrchestrator.build_answer_prompt
+    system, prompt = build("q", [chunk], "statute_lookup", general_knowledge=True)
+    assert "General knowledge (not from your sources)" in prompt
+    assert "say what is missing" not in prompt and "HISTORICAL PATTERN" not in system
+    assert "say what is missing" in build("q", [chunk], "statute_lookup")[1]
+    assert "HISTORICAL PATTERN" in build("q", [chunk], "statute_lookup", "pattern")[0]

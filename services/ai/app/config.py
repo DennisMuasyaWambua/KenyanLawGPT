@@ -215,7 +215,15 @@ class Config:
 
     # Embeddings — voyage-law-2 (legal-domain, 1024-dim) when a key is present,
     # otherwise a deterministic hashing embedder so dev/tests run offline.
-    embedding_provider: str = field(default_factory=lambda: _env("EMBEDDING_PROVIDER", "auto"))  # auto|voyage|hash
+    embedding_provider: str = field(default_factory=lambda: _env("EMBEDDING_PROVIDER", "auto"))  # auto|bge-m3|voyage|hash
+    # Local BGE-M3 (ONNX int8, prepared by scripts/prepare_bge_m3.py). docker-compose
+    # mounts ./models read-only at /models. threads=0 lets onnxruntime decide.
+    bge_m3_dir: str = field(default_factory=lambda: _env("BGE_M3_DIR", "/models/bge-m3-int8"))
+    bge_m3_threads: int = field(default_factory=lambda: int(_env("BGE_M3_THREADS", "0")))
+    # Master secret for the per-firm PII vault (app/privacy/vault.py): base64 of
+    # 32 bytes, kept outside the database. Empty => firm documents are refused
+    # rather than embedded unredacted.
+    pii_vault_key: str = field(default_factory=lambda: _env("PII_VAULT_KEY"))
     voyage_api_key: str = field(default_factory=lambda: _env("VOYAGE_API_KEY"))
     voyage_model: str = field(default_factory=lambda: _env("VOYAGE_MODEL", "voyage-law-2"))
     embedding_dim: int = field(default_factory=lambda: int(_env("EMBEDDING_DIM", "1024")))

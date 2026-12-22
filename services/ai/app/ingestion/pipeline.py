@@ -25,6 +25,7 @@ def _to_date(value: Optional[str]):
 
 from ..chunking import chunk_text
 from ..config import Config
+from .source_policy import ingestion_client
 from ..db import IN_FORCE_STATUSES, vec_literal
 from ..reembed import reembed_rows
 from ..embeddings import EmbeddingProvider
@@ -137,7 +138,7 @@ class IngestionPipeline:
         reports: list[RunReport] = []
         registry = all_crawlers()
         names = source_types or list(registry)
-        async with httpx.AsyncClient(headers={"User-Agent": "CKarwitha-ingest/1.0"}) as http:
+        async with ingestion_client("CKarwitha-ingest/1.0") as http:
             for name in names:
                 crawler_cls = registry.get(name)
                 if crawler_cls is None:

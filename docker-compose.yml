@@ -144,6 +144,14 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-4-8}
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+      # Local BGE-M3 embeddings (no text leaves the box). auto picks it whenever
+      # /models/bge-m3-int8/model.onnx exists: services/ai/scripts/prepare_bge_m3.py.
+      # PII_VAULT_KEY: 32 random bytes, base64 (openssl rand -base64 32); keep it
+      # out of the database backups. Without it firm documents are not ingested.
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
+      BGE_M3_DIR: ${BGE_M3_DIR:-/models/bge-m3-int8}
+      BGE_M3_THREADS: ${BGE_M3_THREADS:-0}
+      PII_VAULT_KEY: ${PII_VAULT_KEY:-}
       # GMI Cloud hosted models (DeepSeek-R1 distill vs Qwen3-235B evaluation).
       GMI_CLOUD_BASE_URL: ${GMI_CLOUD_BASE_URL:-https://api.gmi-serving.com/v1}
       GMI_CLOUD_API_KEY: ${GMI_CLOUD_API_KEY:-}

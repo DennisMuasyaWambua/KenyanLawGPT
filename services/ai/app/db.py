@@ -139,6 +139,58 @@ async def insert_chunks(
     return len(rows)
 
 
+async def insert_redacted_chunks(
+    conn: asyncpg.Connection,
+    archive_id: str,
+    chunks: Sequence[str],
+    embeddings: Sequence[Sequence[float]],
+    metadata: Optional[dict] = None,
+    embedding_model: str = "",
+    redaction_version: int = 1,
+) -> list[int]:
+    """Like insert_chunks, for text already redacted; returns the new chunk ids so
+    the PII vault can record which chunk holds which token."""
+    meta = json.dumps(metadata or {})
+    ids: list[int] = []
+    for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
+        ids.append(await conn.fetchval(
+            """INSERT INTO archive_chunks (archive_id, chunk_index, chunk_text, embedding, metadata,
+                                           embedding_model, redaction_version)
+               VALUES ($1, $2, $3, $4::vector, $5::jsonb, $6, $7) RETURNING id""",
+            archive_id, i, chunk, vec_literal(emb), meta, embedding_model, redaction_version))
+    return ids
+
+
+async def known_names_for_archive(conn: asyncpg.Connection, archive_id: str) -> list[tuple[str, bool]]:
+    """(name, is_minor) for the people a document's matter already records: its
+    parties and its client. These are redacted wherever they appear."""
+    rows = await conn.fetch(
+        """SELECT mp.display_name AS name, mp.is_minor
+             FROM archives a JOIN matter_parties mp ON mp.file_id = a.file_id
+            WHERE a.id = $1
+           UNION
+           SELECT c.name, false
+             FROM archives a JOIN files f ON f.id = a.file_id JOIN clients c ON c.id = f.client_id
+            WHERE a.id = $1""", archive_id)
+    return [(r["name"], r["is_minor"]) for r in rows if (r["name"] or "").strip()]
+
+
+async def record_pages(conn: asyncpg.Connection, archive_id: str, pages: Sequence[Any],
+                       ocr_status: str, ocr_confidence: Optional[float]) -> None:
+    """Per-page extraction method and OCR confidence, plus the document summary."""
+    await conn.execute("DELETE FROM archive_pages WHERE archive_id = $1", archive_id)
+    await conn.executemany(
+        """INSERT INTO archive_pages (archive_id, page_no, extraction, ocr_confidence, needs_review)
+           VALUES ($1, $2, $3, $4, $5)""",
+        [(archive_id, p.page_no, p.extraction, p.ocr_confidence, p.needs_review) for p in pages])
+    await conn.execute("UPDATE archives SET ocr_status = $2, ocr_confidence = $3 WHERE id = $1",
+                       archive_id, ocr_status, ocr_confidence)
+
+
+async def set_redaction_status(conn: asyncpg.Connection, archive_id: str, status: str) -> None:
+    await conn.execute("UPDATE archives SET redaction_status = $2 WHERE id = $1", archive_id, status)
+
+
 async def delete_chunks(conn: asyncpg.Connection, archive_ids: Sequence[str]) -> int:
     if not archive_ids:
         return 0

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -423,7 +425,9 @@ func Audit(database *db.DB) gin.HandlerFunc {
 			IP:       c.ClientIP(),
 			TraceID:  TraceID(c),
 		}
-		if detail, err := json.Marshal(gin.H{"query": c.Request.URL.RawQuery}); err == nil {
+		// Parameter names only: values can carry search terms or client names,
+		// and audit rows are append-only (they can't be erased later).
+		if detail, err := json.Marshal(gin.H{"query_params": auditQueryKeys(c.Request.URL.RawQuery)}); err == nil {
 			entry.Detail = detail
 		}
 		go func() {
@@ -436,4 +440,26 @@ func Audit(database *db.DB) gin.HandlerFunc {
 			}
 		}()
 	}
+}
+
+// auditQueryKeys returns the sorted, de-duplicated parameter names of a raw
+// query string, dropping every value.
+func auditQueryKeys(raw string) []string {
+	keys := []string{}
+	if raw == "" {
+		return keys
+	}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, "&") {
+		name, _, _ := strings.Cut(part, "=")
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		if name != "" && !seen[name] {
+			seen[name] = true
+			keys = append(keys, name)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }

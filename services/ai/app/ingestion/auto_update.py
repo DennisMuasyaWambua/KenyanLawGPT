@@ -20,6 +20,7 @@ import httpx
 
 from .. import db as dbx
 from ..config import Config
+from .source_policy import ingestion_client
 from ..logging_setup import log
 from .models import LegalDocument, RunReport
 from .pipeline import IngestionPipeline
@@ -82,7 +83,7 @@ class AutoUpdateWatcher:
                    "new": [], "amended": [], "repealed": [], "unchanged": 0, "errors": []}
         registry = all_crawlers()
         owns_http = http is None
-        client = http or httpx.AsyncClient(headers={"User-Agent": "CKarwitha-watcher/1.0"})
+        client = http or ingestion_client("CKarwitha-watcher/1.0")
         try:
             for name in self._watched_sources():
                 crawler_cls = registry.get(name)

@@ -362,3 +362,121 @@ def test_auto_update_ingests_new_instrument_and_advances_watermark(env):
 
     assert run(env, vec_count()) >= 1  # embeddings refreshed in the same job
     assert run(env, dbx.get_watermark(env["pool"], AutoUpdateWatcher.SOURCE)) is not None
+
+
+# --- 6. Redaction before indexing -----------------------------------------------
+
+def test_ingest_redacts_personal_data_before_embedding(env):
+    import base64
+
+    from app import db as dbx
+    from app.ingestion.tenant_ingest import TenantIngestor
+    from app.privacy import vault
+
+    cfg = env["cfg"]
+    if not cfg.pii_vault_key:
+        object.__setattr__(cfg, "pii_vault_key", base64.b64encode(os.urandom(32)).decode())
+    tid = TENANT_A
+    client_id, file_id, doc_id, user_id = (str(uuid.uuid4()) for _ in range(4))
+    secret_text = ("Affidavit of Jane Wanjiku, ID No. 23456789, phone 0712 345 678, "
+                   "on behalf of her son Brian Otieno. She was dismissed without a hearing.")
+
+    async def seed():
+        async with dbx.tenant_tx(env["pool"], tid) as conn:
+            await conn.execute("INSERT INTO users (id, email, full_name, role, status, password_hash) "
+                               "VALUES ($1,$2,'t','owner','active','x')", user_id, f"r@{user_id}.test")
+            await conn.execute("INSERT INTO clients (id, name) VALUES ($1, 'Jane Wanjiku')", client_id)
+            await conn.execute("INSERT INTO files (id, reference, title, client_id, created_by) "
+                               "VALUES ($1, $2, 'Wanjiku v Employer', $3, $4)",
+                               file_id, f"F-{file_id[:8]}", client_id, user_id)
+            await conn.execute(
+                "INSERT INTO matter_parties (id, file_id, role, display_name, party_token, is_minor) "
+                "VALUES ($1, $2, 'other', 'Brian Otieno', 'p1', true)", str(uuid.uuid4()), file_id)
+            await conn.execute(
+                "INSERT INTO archives (id, filename, object_key, mime_type, doc_kind, uploaded_by, "
+                "ingest_status, file_id) VALUES ($1,'affidavit.txt',$2,'text/plain','pleading',$3,'pending',$4)",
+                doc_id, f"tenants/{tid}/documents/{doc_id}/affidavit.txt", user_id, file_id)
+
+    run(env, seed())
+    ingestor = TenantIngestor(env["pool"], env["graph"], env["embedder"], cfg)
+
+    async def fake_fetch(tenant_id, object_key):
+        return secret_text.encode()
+
+    ingestor._fetch_object = fake_fetch
+
+    async def go():
+        return [stage async for stage, _, _ in ingestor.ingest(
+            tid, doc_id, f"tenants/{tid}/documents/{doc_id}/affidavit.txt", "affidavit.txt",
+            "text/plain", file_id)]
+
+    assert run(env, go())[-1] == "DONE"
+
+    async def inspect():
+        async with dbx.tenant_tx(env["pool"], tid) as conn:
+            chunks = await conn.fetch("SELECT id, chunk_text, redaction_version FROM archive_chunks "
+                                      "WHERE archive_id = $1", doc_id)
+            vault_rows = await conn.fetch("SELECT entity_type, value_cipher FROM pii_vault")
+            occ = await conn.fetchval("SELECT count(*) FROM pii_occurrences o JOIN archive_chunks c "
+                                      "ON c.id = o.chunk_id WHERE c.archive_id = $1", doc_id)
+            status = await conn.fetchval("SELECT redaction_status FROM archives WHERE id = $1", doc_id)
+            restored = await vault.detokenize(
+                conn, vault.firm_keys(vault.load_master_key(cfg.pii_vault_key), tid),
+                " ".join(r["chunk_text"] for r in chunks))
+            return chunks, vault_rows, occ, status, restored
+
+    chunks, vault_rows, occ, status, restored = run(env, inspect())
+    stored = " ".join(r["chunk_text"] for r in chunks)
+    for raw in ("Wanjiku", "23456789", "0712 345 678", "Otieno"):
+        assert raw not in stored
+        assert all(raw.encode() not in bytes(v["value_cipher"]) for v in vault_rows)
+    assert "dismissed without a hearing" in stored            # the legal content survives
+    assert all(r["redaction_version"] == 1 for r in chunks)
+    assert {"person", "minor", "national_id", "phone"} <= {v["entity_type"] for v in vault_rows}
+    assert occ >= 4 and status == "done"
+    assert "Jane Wanjiku" in restored and "Brian Otieno" in restored and "23456789" in restored
+
+
+def test_ingest_refuses_without_vault_key(env):
+    import dataclasses
+
+    from app.ingestion.tenant_ingest import TenantIngestor
+
+    cfg = dataclasses.replace(env["cfg"], pii_vault_key="")
+    ingestor = TenantIngestor(env["pool"], env["graph"], env["embedder"], cfg)
+
+    async def go():
+        async for _ in ingestor.ingest(TENANT_A, str(uuid.uuid4()), f"tenants/{TENANT_A}/x.txt",
+                                       "x.txt", "text/plain"):
+            pass
+
+    with pytest.raises(RuntimeError, match="PII_VAULT_KEY"):
+        run(env, go())
+
+
+def test_legacy_chunks_are_redacted_in_place(env):
+    import base64
+
+    from app import db as dbx
+    from app.privacy import vault
+    from app.privacy.reprocess import redact_legacy_chunks
+
+    keys = vault.firm_keys(os.urandom(32), TENANT_B)
+    doc_id = env["docs"][TENANT_B]
+
+    async def go():
+        async with dbx.tenant_tx(env["pool"], TENANT_B) as conn:
+            await conn.execute("UPDATE archive_chunks SET chunk_text = chunk_text || ' Call 0722 111 222.' "
+                               "WHERE archive_id = $1", doc_id)
+            n = await redact_legacy_chunks(conn, keys, env["embedder"])
+            again = await redact_legacy_chunks(conn, keys, env["embedder"])
+            rows = await conn.fetch("SELECT chunk_text, redaction_version FROM archive_chunks "
+                                    "WHERE archive_id = $1", doc_id)
+            status = await conn.fetchval("SELECT redaction_status FROM archives WHERE id = $1", doc_id)
+            return n, again, rows, status
+
+    n, again, rows, status = run(env, go())
+    assert n >= 1 and again == 0 and status == "done"
+    assert all(r["redaction_version"] == 1 and "0722 111 222" not in r["chunk_text"] for r in rows)
+    assert all("[[PHONE_" in r["chunk_text"] for r in rows)
+    assert "ODHIAMBO-CONFIDENTIAL-BRAVO" in rows[0]["chunk_text"]     # non-personal text kept

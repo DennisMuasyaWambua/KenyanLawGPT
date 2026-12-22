@@ -11,6 +11,7 @@ import asyncio
 import sys
 import time
 import uuid
+from typing import Callable, Optional
 from pathlib import Path
 
 _GEN = Path(__file__).resolve().parent.parent / "gen"
@@ -38,6 +39,8 @@ from .ingestion.pipeline import IngestionPipeline
 from .ingestion.scheduler import IngestionScheduler
 from .ingestion.tenant_ingest import TenantIngestor
 from .llm import make_llm
+from .privacy.detok import Detokenizer
+from .privacy.vault import load_master_key
 from .logging_setup import init as log_init, log, trace_id_var
 from .reasoning import ReasoningEngine
 from .reembed import stale_vector_count
@@ -95,10 +98,10 @@ async def check_tenant(tenant_ctx: common_pb2.TenantContext, context: grpc.aio.S
     return tid
 
 
-def chunk_to_proto(c: RankedChunk) -> common_pb2.ContextChunk:
+def chunk_to_proto(c: RankedChunk, text: Optional[str] = None) -> common_pb2.ContextChunk:
     return common_pb2.ContextChunk(
         chunk_id=c.chunk_id,
-        text=c.text,
+        text=c.text if text is None else text,
         score=c.score,
         provenance=common_pb2.Provenance(
             source_type=(common_pb2.SOURCE_TYPE_PUBLIC if c.source_type == "PUBLIC"
@@ -114,8 +117,34 @@ def chunk_to_proto(c: RankedChunk) -> common_pb2.ContextChunk:
     )
 
 
-class RetrievalService(retrieval_pb2_grpc.RetrievalServiceServicer):
-    def __init__(self, orchestrator: RetrievalOrchestrator) -> None:
+async def chunks_out(chunks, detok: Optional[Detokenizer]) -> list:
+    """Source snippets for the viewer: private chunks with real values restored."""
+    out = []
+    for c in chunks:
+        text = await detok.text(c.text) if detok and c.source_type != "PUBLIC" else None
+        out.append(chunk_to_proto(c, text))
+    return out
+
+
+class _Detok:
+    """Builds one Detokenizer per request (None when no vault is configured)."""
+
+    def __init__(self, make_detok: Optional[Callable[[str], Detokenizer]]) -> None:
+        self._make = make_detok
+
+    def detok(self, tid: str) -> Optional[Detokenizer]:
+        return self._make(tid) if self._make else None
+
+
+async def _plain(pieces):
+    async for p in pieces:
+        yield p
+
+
+class RetrievalService(_Detok, retrieval_pb2_grpc.RetrievalServiceServicer):
+    def __init__(self, orchestrator: RetrievalOrchestrator,
+                 make_detok: Optional[Callable[[str], Detokenizer]] = None) -> None:
+        super().__init__(make_detok)
         self.orchestrator = orchestrator
 
     async def Retrieve(self, request, context):
@@ -133,11 +162,14 @@ class RetrievalService(retrieval_pb2_grpc.RetrievalServiceServicer):
             # answer_with_judge no-ops unless ENABLE_JUDGE_REASONING and the
             # query names a judge, so the standard path is unchanged otherwise.
             answer = await self.orchestrator.answer_with_judge(tid, request.query, chunks, intent)
+            detok = self.detok(tid)
+            if detok:
+                answer = await detok.text(answer)
             log().info("Retrieve timing retrieve_ms=%.0f answer_ms=%.0f chunks=%d intent=%s",
                        (t1 - t0) * 1000, (time.perf_counter() - t1) * 1000, len(chunks), intent)
             RPC_COUNTER.labels("Retrieve", "ok").inc()
             return retrieval_pb2.RankedContext(
-                chunks=[chunk_to_proto(c) for c in chunks],
+                chunks=await chunks_out(chunks, detok),
                 classified_intent=_INTENT_TO_PROTO.get(intent, common_pb2.QUERY_INTENT_UNSPECIFIED),
                 answer=answer,
                 trace_id=request.trace_id,
@@ -161,13 +193,15 @@ class RetrievalService(retrieval_pb2_grpc.RetrievalServiceServicer):
                 as_of=request.as_of or None,
             )
             t1 = time.perf_counter()
+            detok = self.detok(tid)
             yield retrieval_pb2.RetrievalEvent(
-                chunks=[chunk_to_proto(c) for c in chunks],
+                chunks=await chunks_out(chunks, detok),
                 classified_intent=_INTENT_TO_PROTO.get(intent, common_pb2.QUERY_INTENT_UNSPECIFIED),
                 trace_id=request.trace_id,
             )
             first = None
-            async for piece in self.orchestrator.answer_stream(tid, request.query, chunks, intent):
+            pieces = self.orchestrator.answer_stream(tid, request.query, chunks, intent)
+            async for piece in (detok.stream(pieces) if detok else _plain(pieces)):
                 if first is None:
                     first = time.perf_counter()
                 yield retrieval_pb2.RetrievalEvent(text=piece)
@@ -182,8 +216,10 @@ class RetrievalService(retrieval_pb2_grpc.RetrievalServiceServicer):
             await context.abort(grpc.StatusCode.INTERNAL, "retrieval failed")
 
 
-class ReasoningService(reasoning_pb2_grpc.ReasoningServiceServicer):
-    def __init__(self, engine: ReasoningEngine) -> None:
+class ReasoningService(_Detok, reasoning_pb2_grpc.ReasoningServiceServicer):
+    def __init__(self, engine: ReasoningEngine,
+                 make_detok: Optional[Callable[[str], Detokenizer]] = None) -> None:
+        super().__init__(make_detok)
         self.engine = engine
 
     async def Reason(self, request, context):
@@ -195,13 +231,16 @@ class ReasoningService(reasoning_pb2_grpc.ReasoningServiceServicer):
                 file_id=request.file_id or None,
                 include_superseded=request.include_superseded,
             )
+            detok = self.detok(tid)
+            if detok:
+                answer = await detok.text(answer)
             RPC_COUNTER.labels("Reason", "ok").inc()
             return reasoning_pb2.ReasoningTrace(
                 steps=[reasoning_pb2.ReasoningStep(
                     hop=s.hop, description=s.description,
                     node_ids=s.node_ids, edge_types=s.edge_types,
                 ) for s in steps],
-                context=[chunk_to_proto(c) for c in evidence],
+                context=await chunks_out(evidence, detok),
                 answer=answer,
                 trace_id=request.trace_id,
             )
@@ -223,16 +262,18 @@ class ReasoningService(reasoning_pb2_grpc.ReasoningServiceServicer):
                 include_superseded=request.include_superseded,
             )
             t1 = time.perf_counter()
+            detok = self.detok(tid)
             yield reasoning_pb2.ReasoningEvent(
                 steps=[reasoning_pb2.ReasoningStep(
                     hop=s.hop, description=s.description,
                     node_ids=s.node_ids, edge_types=s.edge_types,
                 ) for s in steps],
-                context=[chunk_to_proto(c) for c in evidence],
+                context=await chunks_out(evidence, detok),
                 trace_id=request.trace_id,
             )
             first = None
-            async for piece in self.engine.synthesis_stream(request.query, steps, evidence):
+            pieces = self.engine.synthesis_stream(request.query, steps, evidence)
+            async for piece in (detok.stream(pieces) if detok else _plain(pieces)):
                 if first is None:
                     first = time.perf_counter()
                 yield reasoning_pb2.ReasoningEvent(text=piece)
@@ -247,8 +288,10 @@ class ReasoningService(reasoning_pb2_grpc.ReasoningServiceServicer):
             await context.abort(grpc.StatusCode.INTERNAL, "reasoning failed")
 
 
-class DraftingService(drafting_pb2_grpc.DraftingServiceServicer):
-    def __init__(self, engine: DraftingEngine) -> None:
+class DraftingService(_Detok, drafting_pb2_grpc.DraftingServiceServicer):
+    def __init__(self, engine: DraftingEngine,
+                 make_detok: Optional[Callable[[str], Detokenizer]] = None) -> None:
+        super().__init__(make_detok)
         self.engine = engine
 
     async def DraftDocument(self, request, context):
@@ -262,7 +305,8 @@ class DraftingService(drafting_pb2_grpc.DraftingServiceServicer):
                 context_query=request.context_query or None,
                 opposing_party=request.opposing_party,
             )
-            async for token in stream:
+            detok = self.detok(tid)
+            async for token in (detok.stream(stream) if detok else stream):
                 yield drafting_pb2.DraftChunk(text=token, is_final=False)
             final = drafting_pb2.DraftChunk(is_final=True, draft_id=str(uuid.uuid4()),
                                             warnings=warnings)
@@ -372,7 +416,11 @@ def config_warnings(cfg: Config, embedder_name: str) -> list[str]:
     if cfg.ingest_offline_samples:
         out.append("INGEST_OFFLINE_SAMPLES is on: public law is a few built-in sample excerpts")
     if embedder_name.startswith("hash"):
-        out.append("no VOYAGE_API_KEY: search matches hashed words, not meaning")
+        out.append("no embedding model installed (run services/ai/scripts/prepare_bge_m3.py): "
+                   "search matches hashed words, not meaning")
+    if not cfg.pii_vault_key:
+        out.append("PII_VAULT_KEY is not set: firm documents are refused, since they cannot be "
+                   "redacted before indexing")
     return out
 
 
@@ -428,9 +476,15 @@ class App:
             log().warning("configuration: %s", warning)
 
         server = grpc.aio.server()
-        retrieval_pb2_grpc.add_RetrievalServiceServicer_to_server(RetrievalService(retriever), server)
-        reasoning_pb2_grpc.add_ReasoningServiceServicer_to_server(ReasoningService(reasoner), server)
-        drafting_pb2_grpc.add_DraftingServiceServicer_to_server(DraftingService(drafter), server)
+        master = load_master_key(self.cfg.pii_vault_key) if self.cfg.pii_vault_key else None
+        pool = self.pool
+        make_detok = (lambda tid: Detokenizer(pool, master, tid)) if master else None
+        retrieval_pb2_grpc.add_RetrievalServiceServicer_to_server(
+            RetrievalService(retriever, make_detok), server)
+        reasoning_pb2_grpc.add_ReasoningServiceServicer_to_server(
+            ReasoningService(reasoner, make_detok), server)
+        drafting_pb2_grpc.add_DraftingServiceServicer_to_server(
+            DraftingService(drafter, make_detok), server)
         ingestion_pb2_grpc.add_IngestionServiceServicer_to_server(
             IngestionService(ingestor, self.firm_queue, self.cfg), server)
 

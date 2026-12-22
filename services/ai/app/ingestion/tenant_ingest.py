@@ -1,7 +1,8 @@
 """Tenant-private document ingestion (the gRPC IngestDocument path).
 
-Fetch from tenant-prefixed object storage -> parse -> chunk -> embed into the
-tenant schema's archive_chunks -> upsert tenant graph nodes (through
+Fetch from tenant-prefixed object storage -> parse (OCR for scanned PDF pages)
+-> redact personal data into the firm's PII vault -> chunk -> embed the REDACTED
+text into the tenant schema's archive_chunks -> upsert tenant graph nodes (through
 TenantScopedGraphQuery only) -> auto-link CITES edges to public statutes and
 cases the document mentions.
 """
@@ -22,7 +23,10 @@ from ..embeddings import EmbeddingProvider
 from ..graph import Graph, TenantScopedGraphQuery
 from ..logging_setup import log
 from ..transcription import LazyTranscriber, TranscriptionProvider, is_audio
+from ..privacy import vault
+from ..privacy.redaction import KnownName, redact
 from .extraction import ExtractedEntities, classify_doc_kind, extract_entities
+from .pdf_text import PageText, TesseractOcr, document_confidence, extract_pdf_pages, ocr_available
 
 
 def _slug(value: str) -> str:
@@ -41,6 +45,11 @@ class TenantIngestor:
         # Audio documents (client-conversation recordings) are transcribed to
         # text before the normal chunk/embed/graph pipeline runs.
         self.transcriber = transcriber or LazyTranscriber(cfg)
+        # No vault key => refuse firm documents rather than embed them unredacted.
+        self._master_key = vault.load_master_key(cfg.pii_vault_key) if cfg.pii_vault_key else None
+        self._ocr = TesseractOcr() if ocr_available() else None
+        if self._ocr is None:
+            log().warning("tesseract/pypdfium2 missing: scanned PDF pages will be flagged, not read")
         self._minio = Minio(
             cfg.s3_endpoint, access_key=cfg.s3_access_key,
             secret_key=cfg.s3_secret_key, secure=cfg.s3_use_ssl, region=cfg.s3_region or None,
@@ -62,17 +71,14 @@ class TenantIngestor:
 
         return await asyncio.to_thread(_get)
 
-    @staticmethod
-    def _extract_text(raw: bytes, mime_type: str, filename: str) -> str:
+    def _extract_pages(self, raw: bytes, mime_type: str, filename: str) -> list[PageText]:
+        """PDFs page by page (OCR for scanned pages); anything else is one 'page'."""
         if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
             try:
-                from pypdf import PdfReader
-
-                reader = PdfReader(io.BytesIO(raw))
-                return "\n\n".join((page.extract_text() or "") for page in reader.pages)
+                return extract_pdf_pages(raw, self._ocr)
             except Exception as exc:
                 log().warning("pdf extraction failed (%s); falling back to raw decode", exc)
-        return raw.decode("utf-8", errors="replace")
+        return [PageText(1, raw.decode("utf-8", errors="replace"), "text_layer")]
 
     async def ingest(
         self,
@@ -85,7 +91,13 @@ class TenantIngestor:
     ) -> AsyncIterator[tuple[str, str, int]]:
         """Yields (stage, message, progress_pct); raises on failure."""
         yield ("FETCHING", f"fetching {object_key}", 10)
+        if self._master_key is None:
+            # Firm text must be redacted before it is embedded or sent to any
+            # hosted model; without the vault key that cannot happen.
+            raise RuntimeError("PII_VAULT_KEY is not configured; firm documents are not "
+                               "ingested until it is (see .env.prod.example)")
         raw = await self._fetch_object(tenant_id, object_key)
+        pages: list[PageText] = []
 
         if is_audio(filename, mime_type):
             # Client-conversation recording: transcribe (multilingual) so the
@@ -104,20 +116,42 @@ class TenantIngestor:
                 raise ValueError("transcription produced no text")
         else:
             yield ("PARSING", f"parsing {filename} ({len(raw)} bytes)", 25)
-            text = self._extract_text(raw, mime_type, filename)
+            pages = await asyncio.to_thread(self._extract_pages, raw, mime_type, filename)
+            text = "\n\n".join(p.text for p in pages)
+            if pages and any(p.extraction == "ocr" for p in pages):
+                review = sum(p.needs_review for p in pages)
+                yield ("PARSING", f"read {sum(p.extraction == 'ocr' for p in pages)} scanned "
+                       f"page(s) by OCR; {review} flagged for review", 32)
             if not text.strip():
                 raise ValueError("document contains no extractable text")
 
+        yield ("PARSING", "removing personal data before indexing", 36)
+        keys = vault.firm_keys(self._master_key, tenant_id)
+        async with dbx.tenant_tx(self.pool, tenant_id) as conn:
+            names = await dbx.known_names_for_archive(conn, archive_id)
+        result = redact(text, keys.token_hmac,
+                        [KnownName(n, "minor" if minor else "person") for n, minor in names])
+
         yield ("CHUNKING", "chunking", 40)
-        chunks = chunk_text(text)
+        chunks = chunk_text(result.text)
 
         yield ("EMBEDDING", f"embedding {len(chunks)} chunk(s)", 60)
         embeddings = await self.embedder.embed(chunks)
         async with dbx.tenant_tx(self.pool, tenant_id) as conn:
+            await vault.store(conn, keys, result.redactions)
             await dbx.delete_chunks(conn, [archive_id])  # idempotent re-ingest
-            await dbx.insert_chunks(conn, archive_id, chunks, embeddings,
-                                    metadata={"filename": filename},
-                                    embedding_model=self.embedder.name)
+            chunk_ids = await dbx.insert_redacted_chunks(
+                conn, archive_id, chunks, embeddings, metadata={"filename": filename},
+                embedding_model=self.embedder.name)
+            for chunk_id, chunk in zip(chunk_ids, chunks):
+                await vault.record_occurrences(conn, chunk_id, chunk)
+            if pages:
+                needed_ocr = any(p.extraction == "ocr" for p in pages)
+                await dbx.record_pages(
+                    conn, archive_id, pages,
+                    ocr_status=("done" if self._ocr else "failed") if needed_ocr else "not_needed",
+                    ocr_confidence=document_confidence(pages))
+            await dbx.set_redaction_status(conn, archive_id, "done")
 
         yield ("GRAPHING", "updating tenant knowledge graph", 80)
         entities = extract_entities(text, filename)

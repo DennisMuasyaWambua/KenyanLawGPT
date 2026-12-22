@@ -6,6 +6,10 @@ RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
 
 # --- runtime stage --------------------------------------------------------------
 FROM python:3.12-slim
+# Tesseract reads scanned PDF pages (English + Kiswahili); see app/ingestion/pdf_text.py.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-swa \
+ && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 10001 wakili
 WORKDIR /app
 COPY --from=build /wheels /wheels

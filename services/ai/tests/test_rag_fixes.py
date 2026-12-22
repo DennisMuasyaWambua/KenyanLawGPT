@@ -130,8 +130,12 @@ def test_production_is_warned_about_demo_settings():
     cfg = Config()
     object.__setattr__(cfg, "env", "prod")
     object.__setattr__(cfg, "ingest_offline_samples", True)
-    assert len(config_warnings(cfg, "hash-v1")) == 2
+    object.__setattr__(cfg, "pii_vault_key", "")
+    warnings = config_warnings(cfg, "hash-v1")
+    assert len(warnings) == 3 and any("PII_VAULT_KEY" in w for w in warnings)
     object.__setattr__(cfg, "ingest_offline_samples", False)
+    object.__setattr__(cfg, "pii_vault_key", "x" * 44)
+    assert config_warnings(cfg, "bge-m3-int8") == []
     assert config_warnings(cfg, "voyage:voyage-law-2") == []
 
 

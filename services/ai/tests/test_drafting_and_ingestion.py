@@ -6,7 +6,7 @@ import uuid
 import pytest
 
 from tests.test_retrieval_regressions import (  # noqa: F401  (fixtures)
-    OUTSIDER, TENANT, UPLOADER, env, loop, pytestmark)
+    OUTSIDER, TEAMMATE, TENANT, UPLOADER, env, loop, pytestmark)
 
 from app.tenancy import Viewer, viewer_var
 
@@ -280,12 +280,15 @@ def test_judge_summary_ignores_files_with_filings_the_user_cannot_see(env):
                 .merge_rel("s", "FILED_IN", "m").merge_rel("m", "RESULTED_IN", "o").build())
         reasoner = JudgeReasoner(env["pool"], graph, env["pipeline"].cfg)
         out = []
-        for viewer in (Viewer(user_id=OUTSIDER), Viewer(user_id=UPLOADER)):
+        for viewer in (Viewer(user_id=OUTSIDER), Viewer(user_id=TEAMMATE), Viewer(user_id=UPLOADER)):
             viewer_var.set(viewer)
             out.append((await reasoner.tenant_pattern(TENANT, judge))[0])
         return out
 
-    assert env["loop"].run_until_complete(go()) == [1, 2]
+    # Both filings belong to the regression matter. Off its team: neither counts
+    # (an outcome would reveal the matter's documents). On it: the open one.
+    # The uploader: both.
+    assert env["loop"].run_until_complete(go()) == [0, 1, 2]
 
 
 def test_as_of_date_reaches_retrieval_over_grpc(env):

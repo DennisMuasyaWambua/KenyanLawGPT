@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, fmtDate } from "@/lib/api";
 import { usePermissions } from "@/lib/usePermissions";
+import MatterTeam from "@/components/MatterTeam";
 
 const STATUSES = ["intake", "active", "awaiting_court", "appeal", "closed"];
 
@@ -172,6 +173,8 @@ export default function FileDetail() {
               </p>
             </div>
           )}
+
+          <MatterTeam fileId={id} />
 
           <div className="card">
             <h3 className="mb-3 font-display text-lg font-bold text-navy">Court status</h3>

@@ -167,3 +167,31 @@ async def test_detokenizer_without_key_passes_through():
 
     d = Detokenizer(None, None, FIRM_A)
     assert await d.text("[[PERSON_abcdefabcdef]]") == "[[PERSON_abcdefabcdef]]"
+
+
+# ---------------------------------------------------------------- model-detected names
+
+def test_detected_names_are_redacted_but_rank_below_known_parties():
+    text = "Witness Achieng Odhiambo saw Baby Otieno at 0712345678."
+    s1 = text.index("Achieng Odhiambo")
+    s2 = text.index("Baby Otieno")
+    detected = [(s1, s1 + len("Achieng Odhiambo"), "person"), (s2, s2 + len("Baby Otieno"), "person")]
+    r = redact(text, KEY, [KnownName("Baby Otieno", "minor")], detected)
+    kinds = {x.value: x.entity_type for x in r.redactions}
+    assert kinds == {"Achieng Odhiambo": "person", "Baby Otieno": "minor", "0712345678": "phone"}
+    assert "Achieng" not in r.text and "Otieno" not in r.text
+
+
+def test_out_of_range_detections_are_ignored():
+    assert redact("short", KEY, detected=[(3, 99, "person"), (-1, 2, "person")]).text == "short"
+
+
+def test_name_detector_title_rules():
+    from app.privacy.ner import _TITLE_AFTER, _TITLE_BEFORE
+
+    assert _TITLE_BEFORE.search("before Hon. Lady Justice ")
+    assert _TITLE_BEFORE.search("delivered by Justice ")
+    assert _TITLE_AFTER.match(", J. delivered")
+    assert _TITLE_AFTER.match(" JA, ")
+    assert not _TITLE_BEFORE.search("the plaintiff ")
+    assert not _TITLE_AFTER.match(" Jane")

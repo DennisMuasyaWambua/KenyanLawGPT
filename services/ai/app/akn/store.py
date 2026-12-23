@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date
 from typing import Optional
 
 from ..db import vec_literal
@@ -65,15 +66,17 @@ def provision_texts(doc: AknDocument) -> list[str]:
 
 
 async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
-                     canonical_url: str = "", source_url: str = "") -> dict:
+                     canonical_url: str = "", source_url: str = "",
+                     repealed: bool = False, repealed_date: Optional[date] = None) -> dict:
     """Load one document. Returns a small report."""
     doc_id = doc_id_for(doc.work_uri)
     full_text = doc.full_text()
     content_hash = hashlib.sha256(full_text.encode()).hexdigest()
+    status = "repealed" if repealed or repealed_date else "current"
     existing = await conn.fetchrow(
-        "SELECT akn_expression_uri, content_hash FROM public_documents WHERE doc_id = $1", doc_id)
+        "SELECT akn_expression_uri, content_hash, status FROM public_documents WHERE doc_id = $1", doc_id)
     if existing and existing["akn_expression_uri"] == doc.expression_uri \
-            and existing["content_hash"] == content_hash:
+            and existing["content_hash"] == content_hash and existing["status"] == status:
         return {"doc_id": doc_id, "status": "unchanged", "provisions": len(doc.provisions)}
 
     texts = provision_texts(doc)
@@ -84,8 +87,8 @@ async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
             """INSERT INTO public_documents
                  (doc_id, title, doc_type, source_url, year, status, content_hash, metadata, full_text,
                   akn_work_uri, akn_expression_uri, expression_date, language, canonical_url,
-                  source_format, fetched_at, effective_date)
-               VALUES ($1,$2,$3,$4,$5,'current',$6,$7::jsonb,$8,$9,$10,$11,$12,$13,'akn_xml',now(),$11)
+                  source_format, fetched_at, effective_date, repealed_date)
+               VALUES ($1,$2,$3,$4,$5,$14,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,'akn_xml',now(),$11,$15)
                ON CONFLICT (doc_id) DO UPDATE SET
                  title = EXCLUDED.title, doc_type = EXCLUDED.doc_type, source_url = EXCLUDED.source_url,
                  year = EXCLUDED.year, content_hash = EXCLUDED.content_hash,
@@ -93,10 +96,12 @@ async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
                  akn_work_uri = EXCLUDED.akn_work_uri, akn_expression_uri = EXCLUDED.akn_expression_uri,
                  expression_date = EXCLUDED.expression_date, language = EXCLUDED.language,
                  canonical_url = EXCLUDED.canonical_url, source_format = 'akn_xml',
+                 status = EXCLUDED.status, repealed_date = EXCLUDED.repealed_date,
                  fetched_at = now(), version = public_documents.version + 1, updated_at = now()""",
             doc_id, doc.title, corpus_doc_type(doc), source_url, _year(doc.work_uri), content_hash,
             json.dumps({"akn_subtype": doc.subtype, "country": doc.country}), full_text,
-            doc.work_uri, doc.expression_uri, doc.expression_date, doc.language, canonical_url)
+            doc.work_uri, doc.expression_uri, doc.expression_date, doc.language, canonical_url,
+            status, repealed_date)
 
         for table, col in (("public_provisions", "doc_id"), ("public_citation_keys", "doc_id"),
                            ("public_legal_edges", "src_doc_id")):
@@ -136,9 +141,10 @@ async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
 
 async def lookup_citation(conn, key: str, act_key: Optional[str] = None) -> list[dict]:
     """Stage-1 exact lookup: provisions (or whole documents) carrying ``key``. With
-    ``act_key`` (from 'section 45 of the Employment Act'), only that Act's sections."""
+    ``act_key`` (from 'section 45 of the Employment Act'), only that Act's sections.
+    Repealed law is returned with its status, so an answer can say it is repealed."""
     rows = await conn.fetch(
-        """SELECT k.doc_id, k.e_id, d.title, p.num, p.heading, p.body
+        """SELECT k.doc_id, k.e_id, d.title, d.status, d.repealed_date, p.num, p.heading, p.body
              FROM public_citation_keys k
              JOIN public_documents d ON d.doc_id = k.doc_id
         LEFT JOIN public_provisions p ON p.doc_id = k.doc_id AND p.e_id = k.e_id AND k.e_id <> ''

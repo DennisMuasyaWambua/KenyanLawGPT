@@ -17,12 +17,14 @@ from ..config import load
 from ..embeddings import EmbeddingProvider, make_embedder
 from ..reembed import _tenant_ids
 from . import vault
+from .ner import make_name_detector
 from .redaction import KnownName, redact
 
 BATCH = 64
 
 
-async def redact_legacy_chunks(conn, keys: vault.FirmKeys, embedder: EmbeddingProvider) -> int:
+async def redact_legacy_chunks(conn, keys: vault.FirmKeys, embedder: EmbeddingProvider,
+                               ner=None) -> int:
     """One firm, inside its tenant_tx. Returns the number of chunks redacted."""
     names_by_archive: dict[str, list[KnownName]] = {}
     total = 0
@@ -38,7 +40,8 @@ async def redact_legacy_chunks(conn, keys: vault.FirmKeys, embedder: EmbeddingPr
                 names_by_archive[r["archive_id"]] = [
                     KnownName(n, "minor" if minor else "person")
                     for n, minor in await dbx.known_names_for_archive(conn, r["archive_id"])]
-            result = redact(r["chunk_text"], keys.token_hmac, names_by_archive[r["archive_id"]])
+            detected = await asyncio.to_thread(ner.find, r["chunk_text"]) if ner else []
+            result = redact(r["chunk_text"], keys.token_hmac, names_by_archive[r["archive_id"]], detected)
             await vault.store(conn, keys, result.redactions)
             redacted.append(result.text)
         vectors = await embedder.embed(redacted)
@@ -62,11 +65,15 @@ async def main() -> None:
         raise SystemExit("PII_VAULT_KEY is not set")
     master = vault.load_master_key(cfg.pii_vault_key)
     embedder = make_embedder(cfg)
+    ner = make_name_detector(cfg)
+    if ner is None:
+        print("warning: no name-detection model; only recorded parties and patterned "
+              "identifiers will be redacted (scripts/prepare_ner.py)")
     pool = await dbx.init_pool(cfg.database_url)
     try:
         for tenant_id in await _tenant_ids(pool):
             async with dbx.tenant_tx(pool, tenant_id) as conn:
-                n = await redact_legacy_chunks(conn, vault.firm_keys(master, tenant_id), embedder)
+                n = await redact_legacy_chunks(conn, vault.firm_keys(master, tenant_id), embedder, ner)
             print(f"{tenant_id}: redacted {n} chunk(s) with {embedder.name}")
     finally:
         await pool.close()

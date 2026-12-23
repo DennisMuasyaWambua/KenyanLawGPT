@@ -58,13 +58,11 @@ func ArchiveByID(ctx context.Context, tx pgx.Tx, id string) (*Archive, error) {
 	return scanArchive(tx.QueryRow(ctx, "SELECT "+docCols+" FROM archives WHERE id=$1", id))
 }
 
-// ListArchives returns current (non-superseded) documents the caller may see:
-// unrestricted, their own uploads, docs shared with them, or all when senior
-// (Managing Partner).
+// ListArchives returns current (non-superseded) documents the caller may see
+// (see DocVisibleSQL: restriction, matter team, shares, Managing Partner).
 func ListArchives(ctx context.Context, tx pgx.Tx, fileID, userID string, senior bool) ([]Archive, error) {
 	q := "SELECT " + docCols + ` FROM archives WHERE superseded = false
-		AND (restricted = false OR uploaded_by = $1 OR $2
-		     OR EXISTS (SELECT 1 FROM archive_shares s WHERE s.archive_id = archives.id AND s.user_id = $1))`
+		AND ` + DocVisibleSQL("archives", "$1::uuid", "$2::boolean")
 	args := []any{userID, senior}
 	if fileID != "" {
 		q += " AND file_id = $3"
@@ -121,8 +119,7 @@ func MarkSuperseded(ctx context.Context, tx pgx.Tx, id string) error {
 func CanAccessArchive(ctx context.Context, tx pgx.Tx, archiveID, userID string, senior bool) (bool, error) {
 	var ok bool
 	err := tx.QueryRow(ctx,
-		`SELECT (a.restricted = false OR a.uploaded_by = $2 OR $3
-		         OR EXISTS (SELECT 1 FROM archive_shares s WHERE s.archive_id = a.id AND s.user_id = $2))
+		`SELECT `+DocVisibleSQL("a", "$2::uuid", "$3::boolean")+`
 		 FROM archives a WHERE a.id = $1`, archiveID, userID, senior).Scan(&ok)
 	return ok, err
 }
@@ -218,15 +215,18 @@ func InsertDraft(ctx context.Context, tx pgx.Tx, d *Draft) error {
 	return err
 }
 
-// draftVisible limits drafts to those whose sources the caller may all see: a
-// draft built from a restricted document can repeat what is in it. $1 is the
-// caller's user id, $2 whether they are senior.
-const draftVisible = `(d.created_by = $1 OR $2 OR NOT EXISTS (
+// draftVisible limits drafts to those the caller could have made: a draft on a
+// matter only for its team, and only when every firm document it cites is one
+// the caller may see (a draft can repeat what is in its sources). $1 is the
+// caller's user id, $2 whether they are senior (Managing Partner).
+var draftVisible = `(d.created_by = $1::uuid OR $2::boolean OR (
+	(d.file_id IS NULL OR EXISTS (SELECT 1 FROM matter_members mm WHERE mm.file_id = d.file_id
+	                               AND mm.user_id = $1::uuid AND mm.revoked_at IS NULL))
+	AND NOT EXISTS (
 	SELECT 1 FROM jsonb_array_elements(d.citations) c
 	JOIN archives a ON a.id::text = c->>'source_id'
 	WHERE c->>'source_type' = 'SOURCE_TYPE_TENANT_PRIVATE'
-	  AND a.restricted AND a.uploaded_by <> $1
-	  AND NOT EXISTS (SELECT 1 FROM archive_shares s WHERE s.archive_id = a.id AND s.user_id = $1)))`
+	  AND NOT ` + DocVisibleSQL("a", "$1::uuid", "$2::boolean") + `)))`
 
 func ListDrafts(ctx context.Context, tx pgx.Tx, fileID, userID string, senior bool) ([]Draft, error) {
 	q := `SELECT d.id, d.file_id, d.doc_type, d.title, d.content, d.citations, d.warnings,

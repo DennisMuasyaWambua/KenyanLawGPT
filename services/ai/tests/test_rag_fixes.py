@@ -126,13 +126,17 @@ def test_voyage_batches_and_says_whether_it_is_a_query(monkeypatch):
     assert calls[-1] == (1, "query")
 
 
-def test_production_is_warned_about_demo_settings():
+def test_production_is_warned_about_demo_settings(tmp_path):
     cfg = Config()
     object.__setattr__(cfg, "env", "prod")
     object.__setattr__(cfg, "ingest_offline_samples", True)
     object.__setattr__(cfg, "pii_vault_key", "")
+    object.__setattr__(cfg, "ner_dir", str(tmp_path / "missing"))
     warnings = config_warnings(cfg, "hash-v1")
-    assert len(warnings) == 3 and any("PII_VAULT_KEY" in w for w in warnings)
+    assert len(warnings) == 4
+    assert any("PII_VAULT_KEY" in w for w in warnings) and any("name-detection" in w for w in warnings)
+    (tmp_path / "model.onnx").write_bytes(b"")
+    object.__setattr__(cfg, "ner_dir", str(tmp_path))
     object.__setattr__(cfg, "ingest_offline_samples", False)
     object.__setattr__(cfg, "pii_vault_key", "x" * 44)
     assert config_warnings(cfg, "bge-m3-int8") == []

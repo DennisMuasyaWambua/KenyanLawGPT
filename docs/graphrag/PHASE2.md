@@ -60,10 +60,36 @@ chunks) re-embeds in seconds.
 
 ## Not done / open
 
-- **Public corpus source (your decision).** Nothing real is loaded: the parser and loader are ready
-  for licensed AKN. Options: a Laws.Africa content API licence (native AKN, recommended), official
-  PDFs, or firm uploads.
-- NER for names and health data that have no cue and are not recorded parties.
+- **Public corpus: needs an API token.** Nothing real is loaded yet. See the follow-up below.
+- Health data that has no cue is not detected.
 - Neo4j public graph sync from these tables and the Cypher contracts (Phase 3).
 - Hardening: ingestion still writes public tables as `wakili_app`; a separate ingestion role is better.
 - Page ranges on chunks (`page_from`/`page_to`) are not yet filled.
+
+## Follow-up (2026-12-23)
+
+**Matter teams.** A document on a matter is visible to that matter's active team
+(`matter_members`), its uploader, people it is shared with, and the Managing Partner. A
+document on no matter stays firm-wide unless restricted. The gateway (`DocVisibleSQL`) and
+the AI service (`_access_sql`) apply the same rule to lists, downloads, drafts, research and
+drafting. Leads and the Managing Partner edit the team on the matter page, and only they can
+change its assigned advocate, since the assignee becomes a lead. Replacing or re-ingesting a
+document needs access to it. Migrations 0025 and 0026 put each existing matter's assigned
+advocate and opener on its team; **anyone else working on an old matter must be added by hand
+after deploying**.
+
+**Names.** `app/privacy/ner.py` finds person names on the server with AfroXLMR-large
+(MasakhaNER; English, Kiswahili, Dholuo and others), int8 ONNX. Judges written with their
+title are kept. A check on 12 invented legal sentences (English and Kiswahili) found all 12
+names with no false hits; that is a smoke test, not a measured accuracy on real files. The
+model is 564 MB on disk and about 1.2 GB in memory while loaded; building it peaks at about
+3.6 GB. Prepare it once with `scripts/prepare_ner.py`, *before*
+`python -m app.privacy.reprocess`: chunks already redacted are not looked at again. Without
+the model, ingest still runs, with a startup warning, and redacts only recorded parties and
+patterned identifiers.
+
+**Kenya Law.** kenyalaw.org's robots.txt (re-read 2026-12-23) sets `ai-input=no`, disallows
+the judgment and gazette paths, and points API users to Laws.Africa, so the source guard
+stays. `python -m app.akn.lawsafrica` loads Kenya legislation from the Laws.Africa Content
+API; set `LAWS_AFRICA_API_TOKEN` first. It has been tested only against a fake API. It loads
+legislation, not judgments.

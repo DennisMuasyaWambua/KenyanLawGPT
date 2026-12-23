@@ -25,15 +25,18 @@ TENANT = "cccccccc-3333-4333-8333-cccccccccccc"
 UPLOADER = "11111111-1111-4111-8111-111111111111"
 SHARED_WITH = "22222222-2222-4222-8222-222222222222"
 OUTSIDER = "33333333-3333-4333-8333-333333333333"
+TEAMMATE = "44444444-4444-4444-8444-444444444444"   # on the matter's team
+REMOVED = "55555555-5555-4555-8555-555555555555"    # was on the team, removed
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "infra" / "migrations" / "tenant"
 
-# marker -> (restricted, superseded, shared with SHARED_WITH)
+# marker -> (restricted, superseded, shared with SHARED_WITH, on the matter)
 DOCS = {
-    "OPENMARKER": (False, False, False),
-    "SECRETMARKER": (True, False, False),
-    "SHAREDMARKER": (True, False, True),
-    "OLDVERSIONMARKER": (False, True, False),
+    "OPENMARKER": (False, False, False, True),
+    "SECRETMARKER": (True, False, False, True),
+    "SHAREDMARKER": (True, False, True, True),
+    "OLDVERSIONMARKER": (False, True, False, True),
+    "FIRMMARKER": (False, False, False, False),     # on no matter: firm-wide
 }
 QUESTION = "What is our settlement strategy for the severance dispute?"
 
@@ -89,20 +92,23 @@ def env(loop):
 
         ids = {}
         async with dbx.tenant_tx(pool, TENANT) as conn:
-            for uid in (UPLOADER, SHARED_WITH, OUTSIDER):
+            for uid in (UPLOADER, SHARED_WITH, OUTSIDER, TEAMMATE, REMOVED):
                 await conn.execute(
                     "INSERT INTO users (id, email, full_name, role, status, password_hash) "
                     "VALUES ($1,$2,'t','associate','active','x')", uid, f"{uid}@t.test")
             await conn.execute(
                 "INSERT INTO files (id, reference, title, created_by) VALUES ($1,'R-1','Severance',$2)",
                 file_id, UPLOADER)
-            for marker, (restricted, superseded, shared) in DOCS.items():
+            await conn.execute("INSERT INTO matter_members (file_id, user_id, access) VALUES "
+                               "($1, $2, 'member'), ($1, $3, 'member')", file_id, TEAMMATE, REMOVED)
+            await conn.execute("UPDATE matter_members SET revoked_at = now() WHERE user_id = $1", REMOVED)
+            for marker, (restricted, superseded, shared, on_matter) in DOCS.items():
                 doc_id = ids[marker] = str(uuid.uuid4())
                 await conn.execute(
                     "INSERT INTO archives (id, file_id, filename, object_key, doc_kind, uploaded_by, "
                     "ingest_status, restricted, superseded) "
                     "VALUES ($1,$2,$3,$4,'precedent_note',$5,'ingested',$6,$7)",
-                    doc_id, file_id, f"{marker}.txt", f"tenants/{TENANT}/{doc_id}",
+                    doc_id, file_id if on_matter else None, f"{marker}.txt", f"tenants/{TENANT}/{doc_id}",
                     UPLOADER, restricted, superseded)
                 if shared:
                     await conn.execute(
@@ -111,7 +117,9 @@ def env(loop):
                 text = f"Settlement strategy for the severance dispute. {marker}"
                 [vector] = await embedder.embed([text])
                 await dbx.insert_chunks(conn, doc_id, [text], [vector])
-        for doc_id in ids.values():
+        for marker, doc_id in ids.items():
+            if not DOCS[marker][3]:
+                continue
             await graph.write(
                 TenantScopedGraphQuery(TENANT)
                 .merge_node("m", "File", {"id": file_id})
@@ -201,11 +209,15 @@ async def _sources(env, rpc, user_id, sees_all):
 
 @pytest.mark.parametrize("rpc", ["Retrieve", "RetrieveStream", "Reason", "ReasonStream", "DraftDocument"])
 @pytest.mark.parametrize("who,user_id,sees_all,expected", [
-    ("no user identity", None, False, {"OPENMARKER"}),
-    ("another associate", OUTSIDER, False, {"OPENMARKER"}),
-    ("shared-with user", SHARED_WITH, False, {"OPENMARKER", "SHAREDMARKER"}),
-    ("uploader", UPLOADER, False, {"OPENMARKER", "SECRETMARKER", "SHAREDMARKER"}),
-    ("managing partner", OUTSIDER, True, {"OPENMARKER", "SECRETMARKER", "SHAREDMARKER"}),
+    # Matter documents: only the matter's team (plus uploader, shares, Managing
+    # Partner). Documents on no matter: the whole firm.
+    ("no user identity", None, False, {"FIRMMARKER"}),
+    ("associate not on the team", OUTSIDER, False, {"FIRMMARKER"}),
+    ("removed from the team", REMOVED, False, {"FIRMMARKER"}),
+    ("team member", TEAMMATE, False, {"FIRMMARKER", "OPENMARKER"}),
+    ("shared-with user", SHARED_WITH, False, {"FIRMMARKER", "SHAREDMARKER"}),
+    ("uploader", UPLOADER, False, {"FIRMMARKER", "OPENMARKER", "SECRETMARKER", "SHAREDMARKER"}),
+    ("managing partner", OUTSIDER, True, {"FIRMMARKER", "OPENMARKER", "SECRETMARKER", "SHAREDMARKER"}),
 ])
 def test_ai_only_sees_documents_the_user_may_see(env, rpc, who, user_id, sees_all, expected):
     assert env["loop"].run_until_complete(_sources(env, rpc, user_id, sees_all)) == expected, who

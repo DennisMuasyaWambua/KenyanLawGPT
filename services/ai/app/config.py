@@ -224,6 +224,15 @@ class Config:
     # 32 bytes, kept outside the database. Empty => firm documents are refused
     # rather than embedded unredacted.
     pii_vault_key: str = field(default_factory=lambda: _env("PII_VAULT_KEY"))
+    # Person-name detection for redaction (app/privacy/ner.py; prepared by
+    # scripts/prepare_ner.py). Loaded on first use, freed after the idle time.
+    # Kenya legislation from the Laws.Africa Content API (app/akn/lawsafrica.py).
+    laws_africa_api_token: str = field(default_factory=lambda: _env("LAWS_AFRICA_API_TOKEN"))
+    laws_africa_place: str = field(default_factory=lambda: _env("LAWS_AFRICA_PLACE", "ke"))
+    ner_dir: str = field(default_factory=lambda: _env("NER_DIR", "/models/ner-afroxlmr-int8"))
+    ner_threshold: float = field(default_factory=lambda: float(_env("NER_THRESHOLD", "0.7")))
+    ner_idle_seconds: float = field(default_factory=lambda: float(_env("NER_IDLE_SECONDS", "600")))
+    ner_threads: int = field(default_factory=lambda: int(_env("NER_THREADS", "0")))
     voyage_api_key: str = field(default_factory=lambda: _env("VOYAGE_API_KEY"))
     voyage_model: str = field(default_factory=lambda: _env("VOYAGE_MODEL", "voyage-law-2"))
     embedding_dim: int = field(default_factory=lambda: int(_env("EMBEDDING_DIM", "1024")))

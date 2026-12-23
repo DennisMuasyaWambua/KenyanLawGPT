@@ -8,6 +8,7 @@ rejected before any data access.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 import uuid
@@ -418,6 +419,9 @@ def config_warnings(cfg: Config, embedder_name: str) -> list[str]:
     if embedder_name.startswith("hash"):
         out.append("no embedding model installed (run services/ai/scripts/prepare_bge_m3.py): "
                    "search matches hashed words, not meaning")
+    if not os.path.exists(os.path.join(cfg.ner_dir, "model.onnx")):
+        out.append("no name-detection model (run services/ai/scripts/prepare_ner.py): names "
+                   "that are not recorded parties are not redacted")
     if not cfg.pii_vault_key:
         out.append("PII_VAULT_KEY is not set: firm documents are refused, since they cannot be "
                    "redacted before indexing")

@@ -22,14 +22,23 @@ IN_FORCE_STATUSES = ("current", "amended", "distinguished")
 _IN_FORCE_SQL = "d.status IN (" + ", ".join(f"'{s}'" for s in IN_FORCE_STATUSES) + ")"
 
 
+def _access_sql(user_param: int, all_param: int, d: str = "d") -> str:
+    """Who may use a firm document; the same rule as the gateway's
+    repository.DocVisibleSQL. The Managing Partner, the uploader and people it is
+    shared with always; otherwise an unrestricted document on no matter (firm
+    precedents) is firm-wide, and one on a matter only for that matter's team."""
+    u, a = f"${user_param}::uuid", f"${all_param}::boolean"
+    return f"""({a} OR {d}.uploaded_by = {u}
+              OR EXISTS (SELECT 1 FROM archive_shares s WHERE s.archive_id = {d}.id AND s.user_id = {u})
+              OR ({d}.restricted = false AND ({d}.file_id IS NULL OR EXISTS (
+                    SELECT 1 FROM matter_members mm WHERE mm.file_id = {d}.file_id
+                       AND mm.user_id = {u} AND mm.revoked_at IS NULL))))"""
+
+
 def _visible_sql(user_param: int, all_param: int) -> str:
-    """The firm documents a viewer may use: never a replaced version, and a
-    restricted one only for its uploader, people it is shared with, or the
-    Managing Partner. Mirrors the gateway's ListArchives."""
-    return f"""d.superseded = false
-             AND (d.restricted = false OR ${all_param}::boolean OR d.uploaded_by = ${user_param}::uuid
-                  OR EXISTS (SELECT 1 FROM archive_shares s
-                             WHERE s.archive_id = d.id AND s.user_id = ${user_param}::uuid))"""
+    """The firm documents a viewer may use: never a replaced version, and only
+    those _access_sql allows."""
+    return f"d.superseded = false AND {_access_sql(user_param, all_param)}"
 
 
 def _any_word_tsquery(param: int) -> str:
@@ -71,15 +80,13 @@ async def hidden_archive_ids(conn: asyncpg.Connection, ids: Sequence[str]) -> se
 
 
 async def restricted_archive_ids(conn: asyncpg.Connection, ids: Sequence[str]) -> set[str]:
-    """Which of these ids are restricted away from the current viewer. Unlike
-    hidden_archive_ids, an older version of an open document does not count."""
+    """Which of these ids the current viewer may not use (restricted, or on a
+    matter whose team they are not on). Unlike hidden_archive_ids, an older
+    version of a document they may see does not count."""
     viewer: Viewer = viewer_var.get()
     rows = await conn.fetch(
-        """SELECT d.id::text AS id FROM archives d
-           WHERE d.id::text = ANY($1::text[]) AND d.restricted AND NOT $3::boolean
-             AND d.uploaded_by IS DISTINCT FROM $2::uuid
-             AND NOT EXISTS (SELECT 1 FROM archive_shares s
-                             WHERE s.archive_id = d.id AND s.user_id = $2::uuid)""",
+        f"""SELECT d.id::text AS id FROM archives d
+           WHERE d.id::text = ANY($1::text[]) AND {_access_sql(2, 3)} IS NOT TRUE""",
         list(ids), viewer.user_id, viewer.sees_all,
     )
     return {r["id"] for r in rows}

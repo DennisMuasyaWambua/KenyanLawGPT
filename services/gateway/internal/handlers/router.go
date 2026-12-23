@@ -92,6 +92,9 @@ func (s *Server) Register(r *gin.Engine) {
 	member.POST("/files/:id/deadlines", perm(rbac.PermMattersEdit), s.AddDeadline)
 	member.POST("/files/:id/notify-client", perm(rbac.PermCommsSend), s.NotifyClient)
 	member.GET("/files/:id/judiciary", perm(rbac.PermMattersViewOwn), s.JudiciaryStatus)
+	member.GET("/files/:id/team", perm(rbac.PermMattersViewOwn), s.ListMatterTeam)
+	member.PUT("/files/:id/team/:user_id", perm(rbac.PermMattersEdit), s.SetMatterTeamMember)
+	member.DELETE("/files/:id/team/:user_id", perm(rbac.PermMattersEdit), s.RemoveMatterTeamMember)
 
 	member.GET("/clients", perm(rbac.PermClientsView), s.ListClients)
 	member.GET("/clients/:id", perm(rbac.PermClientsView), s.GetClient)

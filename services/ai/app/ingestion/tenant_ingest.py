@@ -24,6 +24,7 @@ from ..graph import Graph, TenantScopedGraphQuery
 from ..logging_setup import log
 from ..transcription import LazyTranscriber, TranscriptionProvider, is_audio
 from ..privacy import vault
+from ..privacy.ner import make_name_detector
 from ..privacy.redaction import KnownName, redact
 from .extraction import ExtractedEntities, classify_doc_kind, extract_entities
 from .pdf_text import PageText, TesseractOcr, document_confidence, extract_pdf_pages, ocr_available
@@ -48,6 +49,10 @@ class TenantIngestor:
         # No vault key => refuse firm documents rather than embed them unredacted.
         self._master_key = vault.load_master_key(cfg.pii_vault_key) if cfg.pii_vault_key else None
         self._ocr = TesseractOcr() if ocr_available() else None
+        self._ner = make_name_detector(cfg)
+        if self._ner is None:
+            log().warning("no name-detection model: only recorded parties and patterned "
+                          "identifiers are redacted (scripts/prepare_ner.py)")
         if self._ocr is None:
             log().warning("tesseract/pypdfium2 missing: scanned PDF pages will be flagged, not read")
         self._minio = Minio(
@@ -129,8 +134,9 @@ class TenantIngestor:
         keys = vault.firm_keys(self._master_key, tenant_id)
         async with dbx.tenant_tx(self.pool, tenant_id) as conn:
             names = await dbx.known_names_for_archive(conn, archive_id)
+        detected = await asyncio.to_thread(self._ner.find, text) if self._ner else []
         result = redact(text, keys.token_hmac,
-                        [KnownName(n, "minor" if minor else "person") for n, minor in names])
+                        [KnownName(n, "minor" if minor else "person") for n, minor in names], detected)
 
         yield ("CHUNKING", "chunking", 40)
         chunks = chunk_text(result.text)

@@ -11,8 +11,9 @@ What is detected:
     amounts are left alone), M-Pesa transaction codes, bank account numbers;
   * names the matter already knows: parties and clients passed in by the caller,
     with minors tagged separately.
-What is NOT detected yet: arbitrary names or health details in free text with no
-cue. That needs an NER model and is listed as a follow-up.
+  * other people's names found by the on-server name model (ner.py), passed in
+    as ``detected`` spans.
+What is NOT detected: health details with no cue.
 """
 from __future__ import annotations
 
@@ -83,7 +84,8 @@ def make_token(hmac_key: bytes, entity_type: str, value: str) -> str:
     return f"[[{entity_type.upper()}_{digest[:12]}]]"
 
 
-def redact(text: str, hmac_key: bytes, known_names: Iterable[KnownName] = ()) -> RedactionResult:
+def redact(text: str, hmac_key: bytes, known_names: Iterable[KnownName] = (),
+           detected: Iterable[tuple[int, int, str]] = ()) -> RedactionResult:
     """Return the text with PII replaced by tokens, plus what was replaced."""
     if not text:
         return RedactionResult(text=text or "")
@@ -97,6 +99,12 @@ def redact(text: str, hmac_key: bytes, known_names: Iterable[KnownName] = ()) ->
             continue
         for m in re.finditer(r"(?<!\w)" + re.escape(v) + r"(?!\w)", text, re.I):
             spans.append((m.start(), m.end(), name.entity_type, m.group(0), 0))
+
+    # Model-detected names rank last: a known party (which may be a minor) or a
+    # labelled identifier over the same text wins.
+    for start, end, entity_type in detected:
+        if 0 <= start < end <= len(text):
+            spans.append((start, end, entity_type, text[start:end], 3))
 
     for entity_type, pattern, group in _DETECTORS:
         priority = 1 if group else 2          # a capture group means a cue ("ID No.", "A/C")

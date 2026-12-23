@@ -152,6 +152,13 @@ services:
       BGE_M3_DIR: ${BGE_M3_DIR:-/models/bge-m3-int8}
       BGE_M3_THREADS: ${BGE_M3_THREADS:-0}
       PII_VAULT_KEY: ${PII_VAULT_KEY:-}
+      # Person-name model for redaction (services/ai/scripts/prepare_ner.py);
+      # loaded only while documents are being ingested.
+      NER_DIR: ${NER_DIR:-/models/ner-afroxlmr-int8}
+      NER_IDLE_SECONDS: ${NER_IDLE_SECONDS:-600}
+      # Kenya legislation from the Laws.Africa Content API (python -m app.akn.lawsafrica).
+      LAWS_AFRICA_API_TOKEN: ${LAWS_AFRICA_API_TOKEN:-}
+      LAWS_AFRICA_PLACE: ${LAWS_AFRICA_PLACE:-ke}
       # GMI Cloud hosted models (DeepSeek-R1 distill vs Qwen3-235B evaluation).
       GMI_CLOUD_BASE_URL: ${GMI_CLOUD_BASE_URL:-https://api.gmi-serving.com/v1}
       GMI_CLOUD_API_KEY: ${GMI_CLOUD_API_KEY:-}

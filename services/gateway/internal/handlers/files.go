@@ -73,6 +73,16 @@ func (s *Server) CreateFile(c *gin.Context) {
 		if err := repository.InsertFile(c.Request.Context(), tx, m); err != nil {
 			return err
 		}
+		// Matter documents are visible only to the matter's team: the creator
+		// joins it, and the assigned advocate leads it.
+		if err := repository.EnsureMatterMember(c.Request.Context(), tx, m.ID, m.CreatedBy, "member", m.CreatedBy); err != nil {
+			return err
+		}
+		if m.AssignedTo != nil && *m.AssignedTo != "" {
+			if err := repository.EnsureMatterMember(c.Request.Context(), tx, m.ID, *m.AssignedTo, "lead", m.CreatedBy); err != nil {
+				return err
+			}
+		}
 		return repository.InsertFileEvent(c.Request.Context(), tx, &repository.FileEvent{
 			ID: uuid.NewString(), FileID: m.ID, EventType: "created", Note: "File opened", CreatedBy: m.CreatedBy,
 		})
@@ -110,6 +120,19 @@ func (s *Server) UpdateFile(c *gin.Context) {
 			return err
 		}
 		prevStatus := m.Status
+		newLead := in.AssignedTo != nil && *in.AssignedTo != "" && *in.AssignedTo != deref(m.AssignedTo)
+		if newLead {
+			// The assigned advocate leads the team and so sees its documents:
+			// assigning one is a team change, with the same rule.
+			ok, err := s.canManageTeam(c, tx, m.ID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				c.JSON(http.StatusForbidden, gin.H{"error": "only the matter's lead or the Managing Partner can assign its advocate"})
+				return errHandled
+			}
+		}
 		m.Title, m.Description, m.ClientID = in.Title, in.Description, in.ClientID
 		if in.Status != "" {
 			m.Status = in.Status
@@ -117,6 +140,15 @@ func (s *Server) UpdateFile(c *gin.Context) {
 		m.PracticeArea, m.Court, m.CourtCaseNumber, m.AssignedTo = in.PracticeArea, in.Court, in.CourtCaseNumber, in.AssignedTo
 		if err := repository.UpdateFile(c.Request.Context(), tx, m); err != nil {
 			return err
+		}
+		// A newly assigned advocate leads the matter's team. The previous one
+		// stays on it; the team editor removes people explicitly. An unchanged
+		// assignment does nothing, so saving never restores someone removed.
+		if newLead {
+			if err := repository.EnsureMatterMember(c.Request.Context(), tx, m.ID, *m.AssignedTo, "lead",
+				s.claims(c).UserID()); err != nil {
+				return err
+			}
 		}
 		if prevStatus != m.Status {
 			if err := repository.InsertFileEvent(c.Request.Context(), tx, &repository.FileEvent{

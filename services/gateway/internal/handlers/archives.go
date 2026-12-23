@@ -50,6 +50,9 @@ func (s *Server) PresignUpload(c *gin.Context) {
 	}
 	if s.withTenant(c, func(tx pgx.Tx) error {
 		if in.ReplacesID != "" {
+			if err := s.requireArchiveAccess(c, tx, in.ReplacesID); err != nil {
+				return err
+			}
 			old, err := repository.ArchiveByID(c.Request.Context(), tx, in.ReplacesID)
 			if err != nil {
 				return err
@@ -81,6 +84,9 @@ func (s *Server) IngestDocument(c *gin.Context) {
 	tenant := s.tenant(c)
 	var doc *repository.Archive
 	if !s.withTenant(c, func(tx pgx.Tx) error {
+		if err := s.requireArchiveAccess(c, tx, c.Param("id")); err != nil {
+			return err
+		}
 		d, err := repository.ArchiveByID(c.Request.Context(), tx, c.Param("id"))
 		if err != nil {
 			return err
@@ -177,6 +183,20 @@ func (s *Server) DownloadArchive(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"download_url": url, "filename": doc.Filename})
+}
+
+// requireArchiveAccess answers 403 (and returns errHandled) unless the caller may
+// see the document.
+func (s *Server) requireArchiveAccess(c *gin.Context, tx pgx.Tx, id string) error {
+	ok, err := repository.CanAccessArchive(c.Request.Context(), tx, id, s.claims(c).UserID(), s.isSenior(c))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		c.JSON(http.StatusForbidden, gin.H{"error": "you don't have access to this document"})
+		return errHandled
+	}
+	return nil
 }
 
 // isSenior reports whether the caller is the Managing Partner (sees all

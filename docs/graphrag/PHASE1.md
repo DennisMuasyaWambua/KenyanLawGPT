@@ -130,7 +130,7 @@ block Phase 2.
 enforced by the database: 12 constraints, including composite
 `(tenant_id, id)`. Required props are enforced by Pydantic write contracts and
 the single builder write path. Seven integrity queries
-(`neo4j_integrity_checks.cypher`) run nightly and in CI and must return 0.
+(`services/ai/app/rag/integrity.cypher`) run nightly and in CI and must return 0.
 
 **D6. Bridge direction is structural in both stores.** In Postgres, `law_links`
 (in the firm's schema) has a foreign key *into*
@@ -319,7 +319,7 @@ provider; a platform admin; anyone holding a leaked backup.
 - ❌ Redaction before embedding and before the hosted LLM → D8 (P2)
 - ❌ Retrieval audit of which chunks reached which prompt → `retrieval_events` (P3)
 - ❌ Append-only audit, and query strings stripped from audit detail → D11 (P2)
-- ❌ Graph integrity checks in CI → `neo4j_integrity_checks.cypher` (P4)
+- ❌ Graph integrity checks in CI → `app/rag/integrity.cypher` (P4)
 - ❌ Revoked-access and prompt-injection tests (P4)
 - ❌ Real public corpus (samples only today) (P2)
 - ❌ Semantic embeddings (hashing in production) → decision E1 (P2)

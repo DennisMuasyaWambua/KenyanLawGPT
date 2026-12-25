@@ -191,11 +191,13 @@ class Expander:
                     [c.source_id for c in mine])
                 info = {d["id"]: d for d in docs}
                 events = await conn.fetch(
-                    """SELECT e.file_id::text AS file_id, e.kind, e.due
+                    """SELECT e.file_id::text AS file_id, e.kind,
+                              (e.due AT TIME ZONE 'Africa/Nairobi')::date AS due
                          FROM (SELECT file_id, 'court date' AS kind, date AS due FROM court_dates
                                UNION ALL
                                SELECT file_id, 'deadline', due_at FROM deadlines) e
-                        WHERE e.file_id::text = ANY($1::text[]) AND e.due >= now()
+                        WHERE e.file_id::text = ANY($1::text[])
+                          AND (e.due AT TIME ZONE 'Africa/Nairobi')::date >= (now() AT TIME ZONE 'Africa/Nairobi')::date
                           AND ($3 OR EXISTS (SELECT 1 FROM matter_members mm
                                 WHERE mm.file_id = e.file_id AND mm.user_id = $2::uuid
                                   AND mm.revoked_at IS NULL))

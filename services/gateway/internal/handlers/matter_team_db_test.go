@@ -111,6 +111,13 @@ func TestMatterTeamCannotBeBypassedDB(t *testing.T) {
 		t.Errorf("saving an unchanged assignment restored a removed member (code %d)", code)
 	}
 
+	// No existence oracle: a hidden document and a missing one answer alike.
+	for _, id := range []string{doc, uuid.NewString()} {
+		if w := call("GET", "/archives/:id/download", "/archives/"+id+"/download", "", s.DownloadArchive, tenant, as(outsider)); w.Code != http.StatusForbidden {
+			t.Errorf("downloading %s as an outsider: code %d, want 403", id, w.Code)
+		}
+	}
+
 	replace := `{"filename":"new.txt","replaces_id":"` + doc + `"}`
 	if w := call("POST", "/p", "/p", replace, s.PresignUpload, tenant, as(outsider)); w.Code != http.StatusForbidden {
 		t.Errorf("replacing a document you cannot see: code %d, want 403", w.Code)

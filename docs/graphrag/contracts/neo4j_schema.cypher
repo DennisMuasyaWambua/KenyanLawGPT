@@ -5,7 +5,7 @@
 // property existence, property type or key constraints (verified: error 51N27).
 // Required properties are therefore enforced by (1) the Pydantic write contracts
 // in services/ai/app/contracts.py, (2) the builder-only write path
-// (TenantScopedGraphQuery), and (3) neo4j_integrity_checks.cypher, run nightly
+// (TenantScopedGraphQuery), and (3) services/ai/app/rag/integrity.cypher, run nightly
 // and in CI, every query of which must return 0.
 //
 // Labels are ADDED to existing nodes, not renamed, so current queries keep

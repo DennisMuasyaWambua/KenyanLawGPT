@@ -89,6 +89,9 @@ def redact(text: str, hmac_key: bytes, known_names: Iterable[KnownName] = (),
     """Return the text with PII replaced by tokens, plus what was replaced."""
     if not text:
         return RedactionResult(text=text or "")
+    # A placeholder already in the source is not ours: left alone it could later be
+    # turned into another matter's value. Same length, so detected offsets hold.
+    text = TOKEN_RE.sub(lambda m: "((" + m.group(0)[2:-2] + "))", text)
     # start, end, entity_type, value, priority (lower wins when two detectors
     # claim the same span: known names, then cue-labelled ids, then bare patterns)
     spans: list[tuple[int, int, str, str, int]] = []

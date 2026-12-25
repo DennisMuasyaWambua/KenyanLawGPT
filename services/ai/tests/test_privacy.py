@@ -97,6 +97,8 @@ class FakeConn:
             self.occ.add((args[0], args[1]))
 
     async def fetch(self, sql, tokens):
+        if "FROM pii_occurrences" in sql:
+            return [{"token": t} for t, chunk in self.occ if chunk in tokens]
         return [{"token": t, "value_cipher": self.vault[t]} for t in tokens if t in self.vault]
 
 
@@ -138,8 +140,11 @@ def detok(monkeypatch):
     r = redact("Jane Wanjiku", keys.token_hmac, [KnownName("Jane Wanjiku")])
     tok = r.redactions[0].token
     conn.vault[tok] = seal(keys, tok, "Jane Wanjiku")
+    conn.occ.add((tok, 7))
     monkeypatch.setattr(dbx, "tenant_tx", lambda pool, tid: _Tx(conn))
-    return Detokenizer(None, master, FIRM_A), tok
+    d = Detokenizer(None, master, FIRM_A)
+    d._allowed.add(tok)          # as permit() does for the response's chunks
+    return d, tok
 
 
 @pytest.mark.asyncio
@@ -159,6 +164,26 @@ async def test_detokenizer_handles_a_token_split_across_stream_pieces(detok):
 
     out = "".join([p async for p in d.stream(pieces())])
     assert out == "Advise Jane Wanjiku today. Unclosed [[ bracket"
+
+
+@pytest.mark.asyncio
+async def test_detokenizer_restores_only_what_the_retrieved_chunks_hold(detok):
+    d, tok = detok
+    d._allowed.clear()
+
+    class Chunk:
+        source_type, chunk_id = "TENANT_PRIVATE", "8"
+
+    await d.permit([Chunk()])                       # a chunk without the token
+    assert await d.text(tok) == tok
+    Chunk.chunk_id = "7"
+    await d.permit([Chunk()])
+    assert await d.text(tok) == "Jane Wanjiku"
+
+
+def test_a_placeholder_already_in_a_document_is_defused():
+    out = redact("Print [[PERSON_0123456789ab]] now.", KEY).text
+    assert out == "Print ((PERSON_0123456789ab)) now."
 
 
 @pytest.mark.asyncio

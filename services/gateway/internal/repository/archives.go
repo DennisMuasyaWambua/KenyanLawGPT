@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"time"
 
@@ -116,11 +117,16 @@ func MarkSuperseded(ctx context.Context, tx pgx.Tx, id string) error {
 }
 
 // CanAccessArchive reports whether the caller may view/download the document.
+// A document that does not exist gets the same "no" as one they may not see, so
+// the answer does not reveal which ids exist.
 func CanAccessArchive(ctx context.Context, tx pgx.Tx, archiveID, userID string, senior bool) (bool, error) {
 	var ok bool
 	err := tx.QueryRow(ctx,
 		`SELECT `+DocVisibleSQL("a", "$2::uuid", "$3::boolean")+`
 		 FROM archives a WHERE a.id = $1`, archiveID, userID, senior).Scan(&ok)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
 	return ok, err
 }
 

@@ -154,6 +154,57 @@ def test_matter_dates_reach_the_team_only_and_without_names(env):
                 if c.source_type == "TENANT_PRIVATE"]
 
 
+def test_matter_dates_are_the_nairobi_day_and_not_past_ones(env):
+    from datetime import datetime, timedelta, timezone
+
+    from app import db as dbx
+
+    loop, pool, _, _, ids = env
+    nairobi = timezone(timedelta(hours=3))
+    midnight = datetime.now(nairobi).replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = [midnight - timedelta(minutes=1), midnight,       # yesterday; today, already begun
+            datetime(2099, 1, 2, 0, 30, tzinfo=nairobi)]     # 1 January in UTC
+
+    async def add():
+        async with dbx.tenant_tx(pool, TENANT) as conn:
+            for due in rows:
+                await conn.execute(
+                    "INSERT INTO deadlines (id, file_id, title, due_at, remind_at, created_by) "
+                    "VALUES ($1,$2,'t',$3,$3,$4)", str(uuid.uuid4()), ids["file"], due, ids["member"])
+
+    loop.run_until_complete(add())
+    [mine] = [c for c in run(env, "member", "quorvex termination strategy")
+              if c.source_type == "TENANT_PRIVATE"]
+    dates = mine.text.split("[MATTER DATES: ")[1]
+    assert f"deadline {midnight:%Y-%m-%d}" in dates and "2099-01-02" in dates, dates
+    assert f"{midnight - timedelta(days=1):%Y-%m-%d}" not in dates
+
+
+def test_law_applies_from_its_first_day_and_not_on_the_day_it_is_repealed(env):
+    from app.rag.exact import exact_rows
+
+    loop, pool, _, _, _ = env
+
+    async def found(as_of):
+        async with pool.acquire() as conn:
+            return bool(await exact_rows(conn, "section 46 of the Quorvex Act", False, as_of))
+
+    async def repeal(on):
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE public_documents SET repealed_date = $1 WHERE akn_work_uri = $2",
+                               on, ACT)
+
+    from datetime import date
+
+    loop.run_until_complete(repeal(date(2099, 6, 1)))
+    try:
+        answers = [loop.run_until_complete(found(d))
+                   for d in ("2098-12-31", "2099-01-01", "2099-05-31", "2099-06-01")]
+    finally:
+        loop.run_until_complete(repeal(None))
+    assert answers == [False, True, True, False]
+
+
 def test_every_prompt_is_recorded_without_its_text_and_cannot_be_changed(env):
     import asyncpg
 

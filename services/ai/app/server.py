@@ -133,8 +133,9 @@ class _Detok:
     def __init__(self, make_detok: Optional[Callable[[str], Detokenizer]]) -> None:
         self._make = make_detok
 
-    def detok(self, tid: str) -> Optional[Detokenizer]:
-        return self._make(tid) if self._make else None
+    async def detok(self, tid: str, chunks) -> Optional[Detokenizer]:
+        """Restores only what the given sources hold."""
+        return await self._make(tid).permit(chunks) if self._make else None
 
 
 async def _plain(pieces):
@@ -163,7 +164,7 @@ class RetrievalService(_Detok, retrieval_pb2_grpc.RetrievalServiceServicer):
             # answer_with_judge no-ops unless ENABLE_JUDGE_REASONING and the
             # query names a judge, so the standard path is unchanged otherwise.
             answer = await self.orchestrator.answer_with_judge(tid, request.query, chunks, intent)
-            detok = self.detok(tid)
+            detok = await self.detok(tid, chunks)
             if detok:
                 answer = await detok.text(answer)
             log().info("Retrieve timing retrieve_ms=%.0f answer_ms=%.0f chunks=%d intent=%s",
@@ -194,7 +195,7 @@ class RetrievalService(_Detok, retrieval_pb2_grpc.RetrievalServiceServicer):
                 as_of=request.as_of or None,
             )
             t1 = time.perf_counter()
-            detok = self.detok(tid)
+            detok = await self.detok(tid, chunks)
             yield retrieval_pb2.RetrievalEvent(
                 chunks=await chunks_out(chunks, detok),
                 classified_intent=_INTENT_TO_PROTO.get(intent, common_pb2.QUERY_INTENT_UNSPECIFIED),
@@ -232,7 +233,7 @@ class ReasoningService(_Detok, reasoning_pb2_grpc.ReasoningServiceServicer):
                 file_id=request.file_id or None,
                 include_superseded=request.include_superseded,
             )
-            detok = self.detok(tid)
+            detok = await self.detok(tid, evidence)
             if detok:
                 answer = await detok.text(answer)
             RPC_COUNTER.labels("Reason", "ok").inc()
@@ -263,7 +264,7 @@ class ReasoningService(_Detok, reasoning_pb2_grpc.ReasoningServiceServicer):
                 include_superseded=request.include_superseded,
             )
             t1 = time.perf_counter()
-            detok = self.detok(tid)
+            detok = await self.detok(tid, evidence)
             yield reasoning_pb2.ReasoningEvent(
                 steps=[reasoning_pb2.ReasoningStep(
                     hop=s.hop, description=s.description,
@@ -306,7 +307,7 @@ class DraftingService(_Detok, drafting_pb2_grpc.DraftingServiceServicer):
                 context_query=request.context_query or None,
                 opposing_party=request.opposing_party,
             )
-            detok = self.detok(tid)
+            detok = await self.detok(tid, citations)
             async for token in (detok.stream(stream) if detok else stream):
                 yield drafting_pb2.DraftChunk(text=token, is_final=False)
             final = drafting_pb2.DraftChunk(is_final=True, draft_id=str(uuid.uuid4()),

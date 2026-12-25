@@ -227,11 +227,11 @@ def test_erasure_removes_vectors_and_graph_nodes_for_one_tenant_only(env):
     assert nodes >= 1
 
     # A's data is gone…
-    q = (TenantScopedGraphQuery(TENANT_A).match("d", "Archive")
+    q = (TenantScopedGraphQuery(TENANT_A).match("d", "Archive", id=env["docs"][TENANT_A])
          .returns("d.id AS id").limit(10).build())
     assert env["docs"][TENANT_A] not in {r["id"] for r in run(env, env["graph"].read(q))}
     # …and B's is untouched.
-    q = (TenantScopedGraphQuery(TENANT_B).match("d", "Archive")
+    q = (TenantScopedGraphQuery(TENANT_B).match("d", "Archive", id=env["docs"][TENANT_B])
          .returns("d.id AS id").limit(10).build())
     assert env["docs"][TENANT_B] in {r["id"] for r in run(env, env["graph"].read(q))}
 

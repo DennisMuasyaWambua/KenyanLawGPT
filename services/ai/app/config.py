@@ -229,6 +229,9 @@ class Config:
     # Kenya legislation from the Laws.Africa Content API (app/akn/lawsafrica.py).
     laws_africa_api_token: str = field(default_factory=lambda: _env("LAWS_AFRICA_API_TOKEN"))
     laws_africa_place: str = field(default_factory=lambda: _env("LAWS_AFRICA_PLACE", "ke"))
+    # Live search of the Laws.Africa Knowledge Bases (app/lawsafrica_kb.py), on
+    # when the token is set. Codes are discovered from the account if empty.
+    laws_africa_kb_codes: str = field(default_factory=lambda: _env("LAWS_AFRICA_KB_CODES"))
     ner_dir: str = field(default_factory=lambda: _env("NER_DIR", "/models/ner-afroxlmr-int8"))
     ner_threshold: float = field(default_factory=lambda: float(_env("NER_THRESHOLD", "0.7")))
     ner_idle_seconds: float = field(default_factory=lambda: float(_env("NER_IDLE_SECONDS", "600")))

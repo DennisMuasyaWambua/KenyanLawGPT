@@ -159,6 +159,9 @@ services:
       # Kenya legislation from the Laws.Africa Content API (python -m app.akn.lawsafrica).
       LAWS_AFRICA_API_TOKEN: ${LAWS_AFRICA_API_TOKEN:-}
       LAWS_AFRICA_PLACE: ${LAWS_AFRICA_PLACE:-ke}
+      # With the token set, research also searches Laws.Africa's Knowledge Bases
+      # (client details are stripped from the query first).
+      LAWS_AFRICA_KB_CODES: ${LAWS_AFRICA_KB_CODES:-}
       # GMI Cloud hosted models (DeepSeek-R1 distill vs Qwen3-235B evaluation).
       GMI_CLOUD_BASE_URL: ${GMI_CLOUD_BASE_URL:-https://api.gmi-serving.com/v1}
       GMI_CLOUD_API_KEY: ${GMI_CLOUD_API_KEY:-}

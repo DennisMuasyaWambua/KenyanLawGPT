@@ -14,9 +14,10 @@ import asyncpg
 from . import db as dbx
 from .config import Config
 from .embeddings import EmbeddingProvider
-from .fusion import cap_per_source, rrf_fuse
+from .fusion import RRF_K, cap_per_source, rrf_fuse
 from .graph import Graph, PublicGraphQuery, TenantScopedGraphQuery
 from .judge import JudgeReasoner
+from .lawsafrica_kb import KnowledgeBaseSearch
 from .llm import CONFIDENTIALITY_PREAMBLE, LLMProvider
 from .logging_setup import log
 
@@ -29,6 +30,30 @@ def _has_word(q: str, words: tuple[str, ...]) -> bool:
     """Whole-word / phrase match. Plain ``in`` made "act" fire on "contract" and
     "fact", and "held" on "withheld", mislabelling intent and skewing scores."""
     return any(re.search(r"\b" + re.escape(w) + r"s?\b", q) for w in words)
+
+
+def _kb_chunks(ranked_lists: list[list[dict]]) -> list["RankedChunk"]:
+    """Laws.Africa results as public sources. Their scores compare only within one
+    response, so each is scored by its rank, like the other searches (fusion.py)."""
+    chunks = []
+    for results in ranked_lists:
+        for rank, item in enumerate(results, 1):
+            meta, text = item.get("metadata") or {}, (item.get("content") or {}).get("text") or ""
+            work = meta.get("work_frbr_uri") or ""
+            if not text or not work:
+                continue
+            if meta.get("portion_type") == "summary":
+                text = "(Summary by Laws.Africa, not the text of the judgment)\n" + text
+            title = meta.get("title") or work
+            portion = meta.get("portion_title") or ""
+            chunks.append(RankedChunk(
+                chunk_id=f"lawsafrica:{work}#{meta.get('portion_id') or rank}",
+                text=text, score=(RRF_K + 1) / (RRF_K + rank), source_type="PUBLIC", source_id=work,
+                citation=meta.get("neutral_citation") or (f"{title}, {portion}" if portion else title),
+                source_url=meta.get("portion_public_url") or meta.get("public_url") or "",
+                status="repealed" if meta.get("repealed") else "current",
+                metadata={"title": title, "doc_type": meta.get("frbr_doctype") or ""}))
+    return chunks
 
 
 def _source_label(citation: Optional[str], title: Optional[str]) -> str:
@@ -92,6 +117,8 @@ class RetrievalOrchestrator:
         self.llm = llm
         self.cfg = cfg
         self.judge = JudgeReasoner(pool, graph, cfg)
+        self.knowledge_base = KnowledgeBaseSearch(cfg.laws_africa_api_token, cfg.laws_africa_kb_codes) \
+            if cfg.laws_africa_api_token else None
 
     # -- 1. intent -----------------------------------------------------------
     async def classify_intent(self, query: str) -> str:
@@ -169,10 +196,18 @@ class RetrievalOrchestrator:
         # Graph expansion: docs connected to the anchor file get boosted, and
         # status edges on retrieved public docs surface "overturned by X" facts.
         # as_of => period-accurate law (the version in force on that date).
-        public_rows, tenant_rows, file_doc_ids = await asyncio.gather(
+        async def knowledge_base_search() -> list[list[dict]]:
+            # It holds only the latest law, so it cannot answer "as of" a past date.
+            if not self.knowledge_base or as_of:
+                return []
+            return await self.knowledge_base.search(
+                self.pool, tenant_id, query, fetch_n, include_superseded)
+
+        public_rows, tenant_rows, file_doc_ids, kb_results = await asyncio.gather(
             public_search(),
             tenant_search(),
             file_ids(),
+            knowledge_base_search(),
         )
         status_notes, intent = await asyncio.gather(
             self._status_annotations([r["doc_id"] for r in public_rows]), intent_task)
@@ -197,6 +232,7 @@ class RetrievalOrchestrator:
                 court=r.get("court") or "", year=int(r.get("year") or 0),
                 metadata={"title": r.get("title") or "", "doc_type": r.get("doc_type") or ""},
             ))
+        chunks.extend(_kb_chunks(kb_results))
         for r in tenant_rows:
             score = float(r["score"])
             if intent == "file_reasoning":

@@ -182,6 +182,16 @@ async def known_names_for_archive(conn: asyncpg.Connection, archive_id: str) -> 
     return [(r["name"], r["is_minor"]) for r in rows if (r["name"] or "").strip()]
 
 
+async def firm_names(conn: asyncpg.Connection, tenant_id: str) -> list[str]:
+    """Every name the firm records, to keep out of anything sent outside."""
+    rows = await conn.fetch(
+        """SELECT name FROM clients
+           UNION SELECT display_name FROM matter_parties
+           UNION SELECT full_name FROM users
+           UNION SELECT name FROM public.tenants WHERE id = $1::uuid""", tenant_id)
+    return [r["name"] for r in rows if (r["name"] or "").strip()]
+
+
 async def record_pages(conn: asyncpg.Connection, archive_id: str, pages: Sequence[Any],
                        ocr_status: str, ocr_confidence: Optional[float]) -> None:
     """Per-page extraction method and OCR confidence, plus the document summary."""

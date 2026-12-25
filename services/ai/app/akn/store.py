@@ -65,6 +65,27 @@ def provision_texts(doc: AknDocument) -> list[str]:
     return out
 
 
+CHUNK_CHARS = 3000
+
+
+def search_chunks(doc: AknDocument, texts: list[str]) -> list[tuple[str, str]]:
+    """(e_id, text) rows for public_vectors, the table research searches: one per
+    provision with its own text, long ones split by line under the same heading."""
+    out = []
+    for p, text in zip(doc.provisions, texts):
+        if not p.body:
+            continue
+        head, _, body = text.partition("\n")
+        piece: list[str] = []
+        for line in body.split("\n"):
+            if piece and sum(map(len, piece)) + len(line) > CHUNK_CHARS:
+                out.append((p.e_id, "\n".join([head, *piece])))
+                piece = []
+            piece.append(line)
+        out.append((p.e_id, "\n".join([head, *piece])))
+    return out
+
+
 async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
                      canonical_url: str = "", source_url: str = "",
                      repealed: bool = False, repealed_date: Optional[date] = None) -> dict:
@@ -76,11 +97,14 @@ async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
     existing = await conn.fetchrow(
         "SELECT akn_expression_uri, content_hash, status FROM public_documents WHERE doc_id = $1", doc_id)
     if existing and existing["akn_expression_uri"] == doc.expression_uri \
-            and existing["content_hash"] == content_hash and existing["status"] == status:
+            and existing["content_hash"] == content_hash and existing["status"] == status \
+            and await conn.fetchval("SELECT EXISTS (SELECT 1 FROM public_vectors WHERE doc_id = $1)", doc_id):
         return {"doc_id": doc_id, "status": "unchanged", "provisions": len(doc.provisions)}
 
     texts = provision_texts(doc)
     vectors = await embedder.embed(texts) if texts else []
+    chunks = search_chunks(doc, texts)
+    chunk_vectors = await embedder.embed([t for _, t in chunks]) if chunks else []
 
     async with conn.transaction():
         await conn.execute(
@@ -104,7 +128,7 @@ async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
             status, repealed_date)
 
         for table, col in (("public_provisions", "doc_id"), ("public_citation_keys", "doc_id"),
-                           ("public_legal_edges", "src_doc_id")):
+                           ("public_legal_edges", "src_doc_id"), ("public_vectors", "doc_id")):
             await conn.execute(f"DELETE FROM {table} WHERE {col} = $1", doc_id)
 
         await conn.executemany(
@@ -114,6 +138,13 @@ async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
             [(doc_id, doc.work_uri, p.e_id, p.parent_e_id, p.kind, p.num, p.heading, p.body,
               p.ordinal, doc.expression_date, vec_literal(v), embedder.name)
              for p, v in zip(doc.provisions, vectors)])
+
+        await conn.executemany(
+            """INSERT INTO public_vectors (doc_id, chunk_index, chunk_text, embedding, metadata,
+                                           embedding_model)
+               VALUES ($1,$2,$3,$4::vector,$5::jsonb,$6)""",
+            [(doc_id, i, t, vec_literal(v), json.dumps({"e_id": e_id}), embedder.name)
+             for i, ((e_id, t), v) in enumerate(zip(chunks, chunk_vectors))])
 
         keys = [(k, doc_id, "") for k in keys_for_document(doc.work_uri, doc.title)]
         for p in doc.provisions:

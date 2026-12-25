@@ -93,3 +93,31 @@ the judgment and gazette paths, and points API users to Laws.Africa, so the sour
 stays. `python -m app.akn.lawsafrica` loads Kenya legislation from the Laws.Africa Content
 API; set `LAWS_AFRICA_API_TOKEN` first. It has been tested only against a fake API. It loads
 legislation, not judgments.
+
+## Laws.Africa Knowledge Bases (live search)
+
+With `LAWS_AFRICA_API_TOKEN` set, every research, reasoning and drafting retrieval also searches
+the account's Kenyan Knowledge Bases (`app/lawsafrica_kb.py`). Choose Kenya as the API country.
+The free Sandbox is for prototyping: 100 calls a day, and each search uses one per knowledge base.
+Full legislation download (`app.akn.lawsafrica`) needs a paid Content API plan.
+
+**What leaves the server** is the query after `app/privacy/outbound.py`: recorded names removed,
+capitalised words outside a legal vocabulary removed, identifiers and numbers removed except
+section/article numbers and years, at most 400 characters. A name that is neither recorded nor
+capitalised ("my client otieno" before Otieno is on file) is **not** caught, and neither is a
+description that identifies someone without naming them. Judgment results are summaries, not the
+judgment text. Searches "as of" a past date skip this source.
+
+## The Constitution
+
+Loaded from Parliament's official PDF, since Laws.Africa does not carry it. On the server:
+
+    curl -o models/constitution.pdf https://www.parliament.go.ke/sites/default/files/2023-03/The_Constitution_of_Kenya_2010.pdf
+    docker compose exec ai python -m app.akn.constitution /models/constitution.pdf
+
+Run it after `prepare_bge_m3.py`, so it is embedded with the real model. The loader refuses any file
+without all 264 Articles, 18 Chapters and 6 Schedules, and leaves out the Legal Notices appended to
+the PDF. It is the 2010 text; a later amendment needs a new edition loaded.
+
+**Fixed here:** AKN loading (this, `app.akn.load`, the Laws.Africa sync) wrote only
+`public_provisions`, which research does not search. It now writes `public_vectors` too.

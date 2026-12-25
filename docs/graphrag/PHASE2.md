@@ -62,7 +62,7 @@ chunks) re-embeds in seconds.
 
 - **Public corpus: needs an API token.** Nothing real is loaded yet. See the follow-up below.
 - Health data that has no cue is not detected.
-- Neo4j public graph sync from these tables and the Cypher contracts (Phase 3).
+- Neo4j public graph sync from these tables: done in Phase 3 (`PHASE3.md`).
 - Hardening: ingestion still writes public tables as `wakili_app`; a separate ingestion role is better.
 - Page ranges on chunks (`page_from`/`page_to`) are not yet filled.
 

@@ -175,6 +175,7 @@ async def main(path: str) -> None:
     from .. import db as dbx
     from ..config import load as load_config
     from ..embeddings import make_embedder
+    from ..rag.graph_sync import sync_after_load
     from .store import upsert_akn
 
     doc = parse_constitution([page.extract_text() for page in PdfReader(path).pages])
@@ -184,6 +185,7 @@ async def main(path: str) -> None:
         async with pool.acquire() as conn:
             print(await upsert_akn(conn, doc, make_embedder(cfg), canonical_url=SOURCE_URL,
                                    source_url=SOURCE_URL))
+        await sync_after_load(cfg, pool)
     finally:
         await pool.close()
 

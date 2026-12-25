@@ -4,7 +4,7 @@ Status: **approved 2026-12-22** (Postgres for search, local BGE-M3). The three S
 contracts have moved into `infra/migrations/` (public 0010 and 0011, tenant 0025)
 and run with the normal migrations. The Cypher contracts are still in
 `docs/graphrag/contracts/`; they are applied in Phase 3 with the graph sync.
-Phase 2 progress is in `PHASE2.md`.
+Phase 2 progress is in `PHASE2.md`, Phase 3 in `PHASE3.md`.
 
 Every contract in this phase was tested on 2026-12-22 against throwaway
 containers. The SQL ran on `pgvector/pgvector:pg16` after the repo's full

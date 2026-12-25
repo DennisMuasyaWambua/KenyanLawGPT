@@ -103,7 +103,8 @@ async def test_answer_stream_yields_model_tokens():
     chunk = RankedChunk(chunk_id="c", text="t", score=1, source_type="PUBLIC", source_id="d")
     out = [p async for p in r.answer_stream("t", "q", [chunk], "statute_lookup")]
     assert out[:3] == ["A", "B", "C"]
-    assert len(out) == 4 and "cites none of the sources" in out[3]
+    assert len(out) == 5 and "cites none of the sources" in out[3]
+    assert "not legal advice" in out[4]
 
 
 @pytest.mark.asyncio

@@ -229,6 +229,9 @@ async def search_tenant_chunks(
     file_scope: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     viewer = viewer_var.get()
+    # The access filter runs during the index scan; without this a narrow set of
+    # matters can get back fewer rows than it has.
+    await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
     rows = await conn.fetch(
         f"""SELECT c.id::text AS chunk_id, c.archive_id::text AS archive_id, c.chunk_text,
                   c.metadata::text AS metadata,
@@ -279,7 +282,8 @@ async def search_public_chunks(
             rows = await conn.fetch(
                 """SELECT v.id::text AS chunk_id, v.doc_id, v.chunk_text, v.metadata::text AS metadata,
                           1 - (v.embedding <=> $1::vector) AS score,
-                          d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status
+                          d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status,
+                          d.akn_work_uri, d.expression_date
                    FROM public.public_vectors v
                    JOIN public.public_documents d ON d.doc_id = v.doc_id
                    WHERE (d.effective_date IS NULL OR d.effective_date <= $3::date)
@@ -292,7 +296,8 @@ async def search_public_chunks(
             rows = await conn.fetch(
                 """SELECT v.id::text AS chunk_id, v.doc_id, v.chunk_text, v.metadata::text AS metadata,
                           1 - (v.embedding <=> $1::vector) AS score,
-                          d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status
+                          d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status,
+                          d.akn_work_uri, d.expression_date
                    FROM public.public_vectors v
                    JOIN public.public_documents d ON d.doc_id = v.doc_id
                    WHERE ($3 OR """ + _IN_FORCE_SQL + """)
@@ -309,7 +314,8 @@ async def search_public_chunks_lexical(
     """Full-text counterpart of search_public_chunks (same row shape and the
     same status / as_of filters)."""
     cols = """v.id::text AS chunk_id, v.doc_id, v.chunk_text, v.metadata::text AS metadata,
-              d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status"""
+              d.title, d.doc_type, d.source_url, d.court, d.citation, d.year, d.status,
+              d.akn_work_uri, d.expression_date"""
     base = f"""FROM public.public_vectors v
                JOIN public.public_documents d ON d.doc_id = v.doc_id,
                     {_any_word_tsquery(1)} AS q"""

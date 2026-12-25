@@ -28,6 +28,7 @@ from ..config import load as load_config
 from ..embeddings import EmbeddingProvider, make_embedder
 from ..ingestion.source_policy import ingestion_client
 from ..logging_setup import log
+from ..rag.graph_sync import sync_after_load
 from .parser import AknParseError, parse_akn
 from .store import doc_id_for, upsert_akn
 
@@ -154,6 +155,7 @@ async def main() -> None:
             report = await sync(pool, make_embedder(cfg), client,
                                 args.place or cfg.laws_africa_place, args.full)
         print(report)
+        await sync_after_load(cfg, pool)
     finally:
         await pool.close()
 

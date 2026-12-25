@@ -14,7 +14,8 @@ from .config import Config
 from .graph import Graph, PublicGraphQuery, TenantScopedGraphQuery
 from .llm import CONFIDENTIALITY_PREAMBLE, LLMProvider
 from .logging_setup import log
-from .retrieval import (GENERAL_KNOWLEDGE_RULES, RankedChunk, RetrievalOrchestrator,
+from .rag import audit, verify
+from .retrieval import (GENERAL_KNOWLEDGE_RULES, UNTRUSTED_CONTEXT, context_block, RankedChunk, RetrievalOrchestrator,
                         _source_label, source_notice)
 
 
@@ -51,6 +52,7 @@ class ReasoningEngine:
         answer = await self.llm.complete(system=system, prompt=prompt, max_tokens=1024)
         if general:
             answer += source_notice(answer, len(evidence))
+        answer += verify.footer(answer, evidence, query)
         return steps, evidence, answer
 
     async def synthesis_stream(self, query: str, steps: list[Step],
@@ -64,6 +66,7 @@ class ReasoningEngine:
             yield piece
         if general:
             yield source_notice(answer, len(evidence))
+        yield verify.footer(answer, evidence, query)
 
     async def gather(
         self,
@@ -168,6 +171,7 @@ class ReasoningEngine:
         # fill all eight and the traversal never reaches the model.
         extra = extra[:3]
         evidence = chunks[:8 - len(extra)] + extra
+        await audit.record(self.pool, tenant_id, "reasoning", query, evidence, self.llm)
         return steps, evidence
 
     async def _chunks_for_docs(self, doc_ids: list[str]) -> list[RankedChunk]:
@@ -199,15 +203,11 @@ class ReasoningEngine:
     def _synthesis_prompt(query: str, steps: list[Step], evidence: list[RankedChunk],
                           general_knowledge: bool = False) -> tuple[str, str]:
         trace_lines = [f"hop {s.hop}: {s.description}" for s in steps]
-        ctx_lines = [
-            f"[{i}] ({c.source_type}, status={c.status}) {c.citation or c.source_id}\n{c.text}"
-            for i, c in enumerate(evidence, 1)
-        ]
         prompt = (
             f"Legal reasoning request: {query}\n\n"
             "Graph reasoning trace (how the evidence was found):\n"
             + "\n".join(trace_lines)
-            + "\n\n--- CONTEXT ---\n" + "\n\n".join(ctx_lines) + "\n--- END CONTEXT ---\n\n"
+            + "\n\n--- CONTEXT ---\n" + context_block(evidence) + "\n--- END CONTEXT ---\n\n"
             "Reason step by step across these authorities. Make the chain of authority "
             "explicit (what cites, interprets, amends or overturns what). Flag any "
             "authority that is no longer good law. Cite sources as [n]."
@@ -216,6 +216,7 @@ class ReasoningEngine:
         system = (
             "You are a Kenyan law firm's reasoning engine for Kenyan law. Be precise about "
             "the doctrinal chain and about current vs superseded authority. "
+            + UNTRUSTED_CONTEXT
             + CONFIDENTIALITY_PREAMBLE
         )
         return system, prompt

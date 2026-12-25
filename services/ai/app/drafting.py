@@ -13,7 +13,9 @@ from . import db as dbx
 from .config import Config
 from .llm import CONFIDENTIALITY_PREAMBLE, LLMProvider, truncation_var
 from .logging_setup import log
-from .retrieval import RankedChunk, RetrievalOrchestrator
+from .rag import audit, verify
+from .retrieval import (UNTRUSTED_CONTEXT, RankedChunk, RetrievalOrchestrator,
+                        context_block)
 
 # Skeletons follow common Kenyan practice formats; the LLM adapts them with
 # file facts, clause-library language, and retrieved authority.
@@ -247,10 +249,7 @@ class DraftingEngine:
             citations, _ = await self.retriever.retrieve(
                 tenant_id, context_query or instructions, top_k=6, file_id=file_id,
                 file_scope=file_id or "")
-            law_context = "\n\n".join(
-                f"[{i}] ({c.source_type}, status={c.status}) {c.citation or c.source_id}\n{c.text}"
-                for i, c in enumerate(citations, 1)
-            )
+            law_context = context_block(citations)
         except Exception as exc:
             log().warning("draft grounding retrieval failed: %s", exc)
         if not citations:
@@ -264,6 +263,7 @@ class DraftingEngine:
             "square-bracket placeholder; never invent names, addresses, dates, amounts or "
             "reference numbers. Ground legal assertions in the provided authorities and "
             "cite them inline as [n]. Do not invent citations. "
+            + UNTRUSTED_CONTEXT
             + CONFIDENTIALITY_PREAMBLE
         )
         known = "\n".join(f"{k.replace('_', ' ')}: {v}" for k, v in facts.items() if v)
@@ -274,9 +274,13 @@ class DraftingEngine:
             + (f"--- CONTEXT ---\n{law_context}\n--- END CONTEXT ---\n\n" if law_context else "")
             + f"Template skeleton:\n{fill_template(template, facts)}\n"
         )
-        return self._checked_stream(system, prompt, len(citations), warnings), citations, warnings
+        await audit.record(self.pool, tenant_id, "drafting", context_query or instructions,
+                           citations, self.llm, file_id)
+        stream = self._checked_stream(system, prompt, citations,
+                                      f"{instructions}\n{known}\n{clauses}", warnings)
+        return stream, citations, warnings
 
-    async def _checked_stream(self, system: str, prompt: str, source_count: int,
+    async def _checked_stream(self, system: str, prompt: str, sources: list, given: str,
                               warnings: list[str]) -> AsyncIterator[str]:
         truncated: list = []
         truncation_var.set(truncated)
@@ -286,7 +290,11 @@ class DraftingEngine:
             yield token
         if truncated:
             warnings.append("The draft was cut off at the length limit and is INCOMPLETE.")
-        unknown = unknown_references("".join(text), source_count)
+        missing = verify.unsupported_citations("".join(text), sources, given)
+        if missing:
+            warnings.append("Check these references, which are in none of the sources: "
+                            + ", ".join(missing[:8]) + ".")
+        unknown = unknown_references("".join(text), len(sources))
         if unknown:
             warnings.append("The draft cites " + ", ".join(f"[{n}]" for n in unknown)
                             + ", which matches no source. Do not rely on those citations.")

@@ -37,14 +37,16 @@ ALLOWED_TENANT_LABELS = frozenset(
 )
 ALLOWED_PUBLIC_LABELS = frozenset(
     {"Statute", "CaseLaw", "Judgment", "Opinion", "Judge", "GazetteNotice",
-     "Guideline", "CauseList", "Treaty", "Bill", "TribunalDecision"}
+     "Guideline", "CauseList", "Treaty", "Bill", "TribunalDecision",
+     # Phase 3: the AKN corpus as copied from Postgres (app/rag/graph_sync.py).
+     "LegalDocument", "Provision"}
 )
 ALLOWED_RELS = frozenset(
     {"CITES", "INVOLVES", "SIMILAR_TO", "PART_OF", "AUTHORED", "AMENDS",
      "OVERTURNS", "DISTINGUISHES", "INTERPRETS", "LINKED_TO", "REFERS_TO",
      "HAS_OPINION", "SUPERSEDED_BY",
      # Judge/outcome reasoning + statutory lifecycle (Tasks 4-5).
-     "FILED_IN", "RESULTED_IN", "DECIDED_BY", "RULED_ON", "REPEALS"}
+     "FILED_IN", "RESULTED_IN", "DECIDED_BY", "RULED_ON", "REPEALS", "CONTAINS", "SUPERSEDES"}
 )
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

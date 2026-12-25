@@ -3,7 +3,7 @@
 public_documents     one row per work, keyed by a doc_id derived from the work URI
 public_provisions    one row per addressable provision, embedded with its heading path
 public_citation_keys deterministic keys (art:47, act:2019/24 ...) for Stage-1 lookup
-public_legal_edges   CITES from inline <ref>s, AMENDS / REPEALS from the document's
+public_legal_edges   CITES from inline <ref>s and the law's own cross-references, AMENDS / REPEALS from the document's
                      own modification metadata; never inferred by an LLM here
 
 Re-loading the same expression is a no-op; a new expression replaces the
@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import date
 from typing import Optional
 
 from ..db import vec_literal
 from ..embeddings import EmbeddingProvider
-from .citations import keys_for_document, keys_for_provision
+from .citations import extract, keys_for_document, keys_for_provision
 from .parser import AknDocument, Provision, split_akn_href
 
 _DOC_TYPES = {"judgment": "case_law", "officialGazette": "gazette"}
@@ -83,6 +84,27 @@ def search_chunks(doc: AknDocument, texts: list[str]) -> list[tuple[str, str]]:
                 piece = []
             piece.append(line)
         out.append((p.e_id, "\n".join([head, *piece])))
+    return out
+
+
+def internal_references(doc: AknDocument) -> list[tuple[str, str, str]]:
+    """(from e_id, to e_id, words) for "Article 24" or "section 46" written in this
+    law's own text. A number said to belong to another law is left out."""
+    own_kind = "article" if doc.subtype == "constitution" else "section"
+    targets = {key: p.e_id for p in doc.provisions
+               for key in keys_for_provision(doc.doc_type, doc.subtype, p.kind, p.num)
+               if p.kind == own_kind}
+    out = []
+    for p in doc.provisions:
+        for cite in extract(p.body):
+            target = targets.get(cite.key)
+            if cite.kind != own_kind or not target or "@" in cite.detail \
+                    or p.e_id == target or p.e_id.startswith(target + "__"):
+                continue
+            if re.match(r"(\s*\([0-9a-z]+\))*\s+of\s+(the\s+)?(?!this\b|Constitution\b)[A-Z]",
+                        p.body[cite.end:]):
+                continue
+            out.append((p.e_id, target, cite.text))
     return out
 
 
@@ -156,8 +178,11 @@ async def upsert_akn(conn, doc: AknDocument, embedder: EmbeddingProvider,
         edges = []
         for ref in doc.refs:
             dst_work, dst_e = split_akn_href(ref.href)
-            if dst_work != doc.work_uri:
+            if dst_work != doc.work_uri or (dst_e and dst_e != ref.src_e_id):
                 edges.append((doc_id, ref.src_e_id, "CITES", dst_work, dst_e, "akn_link", ref.text[:500]))
+        linked = {(e[1], e[4]) for e in edges if e[3] == doc.work_uri}
+        edges += [(doc_id, src, "CITES", doc.work_uri, dst, "regex", words)
+                  for src, dst, words in internal_references(doc) if (src, dst) not in linked]
         for mod in doc.modifications:
             dst_work, dst_e = split_akn_href(mod.target_href)
             edges.append((doc_id, "", mod.kind.upper(), dst_work, dst_e, "metadata", ""))

@@ -13,6 +13,7 @@ import sys
 from .. import db as dbx
 from ..config import load as load_config
 from ..embeddings import make_embedder
+from ..rag.graph_sync import sync_after_load
 from .parser import AknParseError, parse_akn
 from .store import upsert_akn
 
@@ -33,6 +34,7 @@ async def main(paths: list[str]) -> int:
             except (AknParseError, OSError) as exc:
                 failures += 1
                 print(f"{path}: skipped ({exc})", file=sys.stderr)
+        await sync_after_load(cfg, pool)
     finally:
         await pool.close()
     return 1 if failures else 0
